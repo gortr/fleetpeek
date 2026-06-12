@@ -8,6 +8,8 @@ cargo build --release
 install -Dm755 target/release/fleetpeek "$HOME/.local/bin/fleetpeek"
 install -Dm644 data/com.github.fleetpeek.desktop \
     "$HOME/.local/share/applications/com.github.fleetpeek.desktop"
+sed -i "s|^Exec=.*|Exec=$HOME/.local/bin/fleetpeek|" \
+    "$HOME/.local/share/applications/com.github.fleetpeek.desktop"
 install -Dm644 data/metainfo/com.github.fleetpeek.metainfo.xml \
     "$HOME/.local/share/metainfo/com.github.fleetpeek.metainfo.xml"
 install -Dm644 data/icons/hicolor/scalable/apps/com.github.fleetpeek.svg \

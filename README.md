@@ -61,6 +61,45 @@ To run the standard local verification pass:
 scripts/check.sh
 ```
 
+## Local Install
+
+For local desktop testing, use the install helper:
+
+```sh
+scripts/install-local.sh
+```
+
+This builds a release binary and installs FleetPeek under the current user's home directory:
+
+```text
+~/.local/bin/fleetpeek
+~/.local/share/applications/com.github.fleetpeek.desktop
+~/.local/share/metainfo/com.github.fleetpeek.metainfo.xml
+~/.local/share/icons/hicolor/scalable/apps/com.github.fleetpeek.svg
+```
+
+After install, FleetPeek should appear in your desktop environment's app launcher. If it does not appear immediately, log out and back in, restart your launcher/menu, or run:
+
+```sh
+update-desktop-database ~/.local/share/applications
+gtk-update-icon-cache ~/.local/share/icons/hicolor
+```
+
+The local install script writes the installed desktop launcher with an absolute `Exec` path to `~/.local/bin/fleetpeek`, so it does not require `~/.local/bin` to be present in your desktop environment's `PATH`.
+
+To remove the local install files:
+
+```sh
+scripts/uninstall-local.sh
+```
+
+The uninstall script removes the installed binary and desktop metadata only. It leaves user config and logs in place:
+
+```text
+~/.config/fleetpeek/config.json
+~/.local/state/fleetpeek/logs/
+```
+
 Config is stored at:
 
 ```text

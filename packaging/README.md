@@ -40,6 +40,7 @@ For a manual install after building a release binary:
 cargo build --release
 install -Dm755 target/release/fleetpeek ~/.local/bin/fleetpeek
 install -Dm644 data/com.github.fleetpeek.desktop ~/.local/share/applications/com.github.fleetpeek.desktop
+sed -i "s|^Exec=.*|Exec=$HOME/.local/bin/fleetpeek|" ~/.local/share/applications/com.github.fleetpeek.desktop
 install -Dm644 data/metainfo/com.github.fleetpeek.metainfo.xml ~/.local/share/metainfo/com.github.fleetpeek.metainfo.xml
 install -Dm644 data/icons/hicolor/scalable/apps/com.github.fleetpeek.svg ~/.local/share/icons/hicolor/scalable/apps/com.github.fleetpeek.svg
 update-desktop-database ~/.local/share/applications || true
