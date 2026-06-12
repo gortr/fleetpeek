@@ -1,0 +1,1651 @@
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    rc::Rc,
+    sync::{mpsc, Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+use gtk::glib::translate::IntoGlib;
+use gtk::prelude::*;
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        xproto::{Allow, ConnectionExt, GrabMode, Keycode, ModMask},
+        Event,
+    },
+    rust_connection::RustConnection,
+};
+
+use crate::{
+    config::{AppConfig, SavedPosition},
+    eve_window::EveWindow,
+    logging,
+    ui::client_card::ClientCard,
+    window_manager::X11WindowManager,
+};
+
+pub struct FleetPeekMainWindow {
+    window: gtk::ApplicationWindow,
+}
+
+struct State {
+    app: gtk::Application,
+    config: RefCell<AppConfig>,
+    global_hotkeys: Arc<Mutex<GlobalHotkeyBindings>>,
+    css_provider: gtk::CssProvider,
+    scan_source: RefCell<Option<gtk::glib::SourceId>>,
+    settings_window: RefCell<Option<gtk::ApplicationWindow>>,
+    wm: Option<X11WindowManager>,
+    status: gtk::Label,
+    count: gtk::Label,
+    empty: gtk::Label,
+    list: gtk::ListBox,
+    cards: RefCell<BTreeMap<String, ClientCard>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OrderMove {
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CycleDirection {
+    Next,
+    Previous,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HotkeyBinding {
+    CycleNext,
+    CyclePrevious,
+    ToggleCards,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HotkeyAction {
+    Cycle(CycleDirection),
+    ToggleCards,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct GlobalHotkeyBindings {
+    cycle_next: String,
+    cycle_previous: String,
+    toggle_cards: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HotkeySpec {
+    keysym: u32,
+    modifiers: ModMask,
+}
+
+impl FleetPeekMainWindow {
+    pub fn new(app: &gtk::Application) -> Self {
+        let config = AppConfig::load();
+        let global_hotkeys = Arc::new(Mutex::new(GlobalHotkeyBindings::from_config(&config)));
+        let css_provider = install_css(&config.active_border_color);
+        let wm = match X11WindowManager::connect() {
+            Ok(wm) => Some(wm),
+            Err(error) => {
+                tracing::error!(?error, "X11 connection failed");
+                None
+            }
+        };
+
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("FleetPeek")
+            .default_width(560)
+            .default_height(420)
+            .build();
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        root.set_margin_top(16);
+        root.set_margin_bottom(16);
+        root.set_margin_start(16);
+        root.set_margin_end(16);
+
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let status = gtk::Label::new(Some("Scanning for EVE clients..."));
+        status.set_xalign(0.0);
+        status.set_hexpand(true);
+
+        let cycle_previous = gtk::Button::with_label("Previous");
+        let cycle_next = gtk::Button::with_label("Next");
+        let refresh = gtk::Button::with_label("Refresh");
+        let settings = gtk::Button::with_label("Settings");
+
+        toolbar.append(&status);
+        toolbar.append(&cycle_previous);
+        toolbar.append(&cycle_next);
+        toolbar.append(&refresh);
+        toolbar.append(&settings);
+
+        let count = gtk::Label::new(Some("0 detected"));
+        count.set_xalign(0.0);
+        count.add_css_class("title-4");
+
+        let empty = gtk::Label::new(Some(
+            "No EVE clients detected. Launcher and generic EVE windows are ignored.",
+        ));
+        empty.set_xalign(0.0);
+        empty.set_wrap(true);
+        empty.add_css_class("dim-label");
+        empty.set_visible(false);
+
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::None);
+        list.add_css_class("boxed-list");
+
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&list)
+            .build();
+
+        root.append(&toolbar);
+        root.append(&count);
+        root.append(&empty);
+        root.append(&scroller);
+        window.set_child(Some(&root));
+
+        let state = Rc::new(State {
+            app: app.clone(),
+            config: RefCell::new(config),
+            global_hotkeys,
+            css_provider,
+            scan_source: RefCell::new(None),
+            settings_window: RefCell::new(None),
+            wm,
+            status,
+            count,
+            empty,
+            list,
+            cards: RefCell::new(BTreeMap::new()),
+        });
+
+        let refresh_state = Rc::clone(&state);
+        refresh.connect_clicked(move |_| refresh_state.refresh());
+
+        let cycle_previous_state = Rc::clone(&state);
+        cycle_previous.connect_clicked(move |_| {
+            cycle_previous_state.run_hotkey_action(HotkeyAction::Cycle(CycleDirection::Previous));
+        });
+
+        let cycle_next_state = Rc::clone(&state);
+        cycle_next.connect_clicked(move |_| {
+            cycle_next_state.run_hotkey_action(HotkeyAction::Cycle(CycleDirection::Next));
+        });
+
+        let settings_state = Rc::clone(&state);
+        settings.connect_clicked(move |_| settings_state.show_settings_window());
+
+        install_hotkey_controller(&window, Rc::clone(&state));
+        state.start_global_hotkeys();
+
+        state.refresh();
+        state.restart_scan_timer();
+
+        Self { window }
+    }
+
+    pub fn show(&self) {
+        self.window.present();
+    }
+}
+
+impl State {
+    fn start_global_hotkeys(self: &Rc<Self>) {
+        let bindings = Arc::clone(&self.global_hotkeys);
+        let (sender, receiver) = mpsc::channel();
+
+        thread::spawn(move || {
+            if let Err(error) = run_global_hotkey_listener(bindings, sender) {
+                tracing::warn!(?error, "global hotkey listener stopped");
+            }
+        });
+
+        let state = Rc::clone(self);
+        gtk::glib::timeout_add_local(Duration::from_millis(30), move || {
+            while let Ok(action) = receiver.try_recv() {
+                state.run_hotkey_action(action);
+            }
+
+            gtk::glib::ControlFlow::Continue
+        });
+    }
+
+    fn show_settings_window(self: &Rc<Self>) {
+        if let Some(window) = self.settings_window.borrow().as_ref() {
+            window.present();
+            return;
+        }
+
+        let config = self.config.borrow().clone();
+        let window = gtk::ApplicationWindow::builder()
+            .application(&self.app)
+            .title("FleetPeek Settings")
+            .default_width(420)
+            .default_height(560)
+            .resizable(true)
+            .build();
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        root.set_margin_top(16);
+        root.set_margin_bottom(16);
+        root.set_margin_start(16);
+        root.set_margin_end(16);
+
+        let cards_options = settings_grid();
+        let hotkey_options = settings_grid();
+        let logging_options = settings_grid();
+        let advanced_options = settings_grid();
+
+        let notebook = gtk::Notebook::new();
+        notebook.set_vexpand(true);
+        notebook.append_page(&cards_options, Some(&gtk::Label::new(Some("Cards"))));
+        notebook.append_page(&hotkey_options, Some(&gtk::Label::new(Some("Hotkeys"))));
+        notebook.append_page(&logging_options, Some(&gtk::Label::new(Some("Logging"))));
+        notebook.append_page(&advanced_options, Some(&gtk::Label::new(Some("Advanced"))));
+
+        let show_cards = gtk::CheckButton::with_label("Show floating cards");
+        show_cards.set_active(config.show_cards);
+        cards_options.attach(&show_cards, 0, 0, 2, 1);
+
+        let always_on_top = gtk::CheckButton::with_label("Keep cards on top");
+        always_on_top.set_active(config.always_on_top);
+        cards_options.attach(&always_on_top, 0, 1, 2, 1);
+
+        let minimize_inactive = gtk::CheckButton::with_label("Minimize inactive clients");
+        minimize_inactive.set_active(config.minimize_inactive_clients);
+        advanced_options.attach(&minimize_inactive, 0, 0, 2, 1);
+
+        let active_border_label = gtk::Label::new(Some("Active border"));
+        active_border_label.set_xalign(0.0);
+        let active_border =
+            gtk::ColorButton::with_rgba(&parse_config_color(&config.active_border_color));
+        active_border.set_use_alpha(false);
+        cards_options.attach(&active_border_label, 0, 2, 1, 1);
+        cards_options.attach(&active_border, 1, 2, 1, 1);
+
+        let card_width_label = gtk::Label::new(Some("Card width"));
+        card_width_label.set_xalign(0.0);
+        let card_width = gtk::SpinButton::with_range(160.0, 640.0, 10.0);
+        card_width.set_value(f64::from(config.card_width));
+        cards_options.attach(&card_width_label, 0, 3, 1, 1);
+        cards_options.attach(&card_width, 1, 3, 1, 1);
+
+        let card_height_label = gtk::Label::new(Some("Card height"));
+        card_height_label.set_xalign(0.0);
+        let card_height = gtk::SpinButton::with_range(56.0, 240.0, 4.0);
+        card_height.set_value(f64::from(config.card_height));
+        cards_options.attach(&card_height_label, 0, 4, 1, 1);
+        cards_options.attach(&card_height, 1, 4, 1, 1);
+
+        let scan_interval_label = gtk::Label::new(Some("Scan interval ms"));
+        scan_interval_label.set_xalign(0.0);
+        let scan_interval = gtk::SpinButton::with_range(500.0, 10000.0, 250.0);
+        scan_interval.set_value(config.scan_interval_ms as f64);
+        advanced_options.attach(&scan_interval_label, 0, 1, 1, 1);
+        advanced_options.attach(&scan_interval, 1, 1, 1, 1);
+
+        let logging_enabled = gtk::CheckButton::with_label("Write log files");
+        logging_enabled.set_active(config.logging_enabled);
+        logging_options.attach(&logging_enabled, 0, 0, 2, 1);
+
+        let log_retention_label = gtk::Label::new(Some("Log retention"));
+        log_retention_label.set_xalign(0.0);
+        let log_retention = gtk::ComboBoxText::new();
+        for days in [1_u64, 7, 15, 30] {
+            log_retention.append(Some(&days.to_string()), &format!("{days} days"));
+        }
+        log_retention.set_active_id(Some(&config.log_retention_days.to_string()));
+        logging_options.attach(&log_retention_label, 0, 1, 1, 1);
+        logging_options.attach(&log_retention, 1, 1, 1, 1);
+
+        let hotkey_next_label = gtk::Label::new(Some("Cycle next hotkey"));
+        hotkey_next_label.set_xalign(0.0);
+        let hotkey_next = hotkey_entry(&config.hotkeys.cycle_next);
+        hotkey_options.attach(&hotkey_next_label, 0, 0, 1, 1);
+        hotkey_options.attach(&hotkey_next, 1, 0, 1, 1);
+
+        let hotkey_previous_label = gtk::Label::new(Some("Cycle previous hotkey"));
+        hotkey_previous_label.set_xalign(0.0);
+        let hotkey_previous = hotkey_entry(&config.hotkeys.cycle_previous);
+        hotkey_options.attach(&hotkey_previous_label, 0, 1, 1, 1);
+        hotkey_options.attach(&hotkey_previous, 1, 1, 1, 1);
+
+        let hotkey_toggle_cards_label = gtk::Label::new(Some("Toggle cards hotkey"));
+        hotkey_toggle_cards_label.set_xalign(0.0);
+        let hotkey_toggle_cards = hotkey_entry(&config.hotkeys.toggle_cards);
+        hotkey_options.attach(&hotkey_toggle_cards_label, 0, 2, 1, 1);
+        hotkey_options.attach(&hotkey_toggle_cards, 1, 2, 1, 1);
+
+        let hotkey_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let test_previous = gtk::Button::with_label("Test previous");
+        let test_next = gtk::Button::with_label("Test next");
+        let test_toggle_cards = gtk::Button::with_label("Test cards");
+        hotkey_actions.append(&test_previous);
+        hotkey_actions.append(&test_next);
+        hotkey_actions.append(&test_toggle_cards);
+        hotkey_options.attach(&hotkey_actions, 0, 3, 2, 1);
+
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.set_halign(gtk::Align::End);
+        let reset_order = gtk::Button::with_label("Reset client order");
+        let reset_positions = gtk::Button::with_label("Reset card positions");
+        let close = gtk::Button::with_label("Close");
+        actions.append(&reset_order);
+        actions.append(&reset_positions);
+        actions.append(&close);
+
+        root.append(&notebook);
+        root.append(&actions);
+        window.set_child(Some(&root));
+
+        let show_cards_state = Rc::clone(self);
+        show_cards.connect_toggled(move |button| {
+            show_cards_state.set_cards_visible(button.is_active());
+        });
+
+        let top_state = Rc::clone(self);
+        always_on_top.connect_toggled(move |button| {
+            top_state.set_cards_always_on_top(button.is_active());
+        });
+
+        let minimize_state = Rc::clone(self);
+        minimize_inactive.connect_toggled(move |button| {
+            minimize_state.set_minimize_inactive_clients(button.is_active());
+        });
+
+        let color_state = Rc::clone(self);
+        active_border.connect_color_set(move |button| {
+            color_state.set_active_border_color(rgba_to_css(&button.rgba()));
+        });
+
+        let width_state = Rc::clone(self);
+        card_width.connect_value_changed(move |spin| {
+            width_state.set_card_width(spin.value_as_int());
+        });
+
+        let height_state = Rc::clone(self);
+        card_height.connect_value_changed(move |spin| {
+            height_state.set_card_height(spin.value_as_int());
+        });
+
+        let scan_state = Rc::clone(self);
+        scan_interval.connect_value_changed(move |spin| {
+            scan_state.set_scan_interval(spin.value_as_int() as u64);
+        });
+
+        let logging_state = Rc::clone(self);
+        logging_enabled.connect_toggled(move |button| {
+            logging_state.set_logging_enabled(button.is_active());
+        });
+
+        let retention_state = Rc::clone(self);
+        log_retention.connect_changed(move |combo| {
+            let Some(days) = combo.active_id().and_then(|id| id.parse::<u64>().ok()) else {
+                return;
+            };
+            retention_state.set_log_retention_days(days);
+        });
+
+        let hotkey_next_state = Rc::clone(self);
+        hotkey_next.connect_changed(move |entry| {
+            hotkey_next_state.set_hotkey(HotkeyBinding::CycleNext, entry.text().as_str());
+        });
+        install_hotkey_capture(&hotkey_next, Rc::clone(self), HotkeyBinding::CycleNext);
+
+        let hotkey_previous_state = Rc::clone(self);
+        hotkey_previous.connect_changed(move |entry| {
+            hotkey_previous_state.set_hotkey(HotkeyBinding::CyclePrevious, entry.text().as_str());
+        });
+        install_hotkey_capture(
+            &hotkey_previous,
+            Rc::clone(self),
+            HotkeyBinding::CyclePrevious,
+        );
+
+        let hotkey_toggle_state = Rc::clone(self);
+        hotkey_toggle_cards.connect_changed(move |entry| {
+            hotkey_toggle_state.set_hotkey(HotkeyBinding::ToggleCards, entry.text().as_str());
+        });
+        install_hotkey_capture(
+            &hotkey_toggle_cards,
+            Rc::clone(self),
+            HotkeyBinding::ToggleCards,
+        );
+
+        let test_previous_state = Rc::clone(self);
+        test_previous.connect_clicked(move |_| {
+            test_previous_state.run_hotkey_action(HotkeyAction::Cycle(CycleDirection::Previous));
+        });
+
+        let test_next_state = Rc::clone(self);
+        test_next.connect_clicked(move |_| {
+            test_next_state.run_hotkey_action(HotkeyAction::Cycle(CycleDirection::Next));
+        });
+
+        let test_toggle_state = Rc::clone(self);
+        test_toggle_cards.connect_clicked(move |_| {
+            test_toggle_state.run_hotkey_action(HotkeyAction::ToggleCards);
+        });
+
+        let reset_state = Rc::clone(self);
+        reset_positions.connect_clicked(move |_| {
+            reset_state.reset_card_positions();
+        });
+
+        let reset_order_state = Rc::clone(self);
+        reset_order.connect_clicked(move |_| {
+            reset_order_state.reset_client_order();
+        });
+
+        let close_window = window.clone();
+        close.connect_clicked(move |_| close_window.close());
+
+        let cleanup_state = Rc::clone(self);
+        window.connect_close_request(move |_| {
+            cleanup_state.settings_window.borrow_mut().take();
+            gtk::glib::Propagation::Proceed
+        });
+
+        let cleanup_state = Rc::clone(self);
+        window.connect_destroy(move |_| {
+            cleanup_state.settings_window.borrow_mut().take();
+        });
+
+        *self.settings_window.borrow_mut() = Some(window.clone());
+        window.present();
+    }
+
+    fn refresh(self: &Rc<Self>) {
+        let Some(wm) = &self.wm else {
+            self.status.set_text("X11 display is unavailable");
+            self.count.set_text("0 detected");
+            return;
+        };
+
+        self.save_card_positions();
+
+        match wm.scan_eve_windows() {
+            Ok(mut windows) => {
+                self.ensure_client_order(&windows);
+                self.sort_windows_by_client_order(&mut windows);
+                self.status.set_text("Last scan complete");
+                self.count.set_text(&format_client_count(windows.len()));
+                self.empty.set_visible(windows.is_empty());
+                self.rebuild_list(&windows);
+                self.sync_cards(&windows);
+                self.apply_card_window_state();
+            }
+            Err(error) => {
+                tracing::warn!(?error, "scan failed");
+                self.status.set_text("Scan failed; see logs");
+            }
+        }
+    }
+
+    fn rebuild_list(self: &Rc<Self>, windows: &[EveWindow]) {
+        while let Some(child) = self.list.first_child() {
+            self.list.remove(&child);
+        }
+
+        for (index, eve_window) in windows.iter().enumerate() {
+            self.list
+                .append(&self.client_row(eve_window, index, windows.len()));
+        }
+    }
+
+    fn client_row(
+        self: &Rc<Self>,
+        eve_window: &EveWindow,
+        index: usize,
+        window_count: usize,
+    ) -> gtk::ListBoxRow {
+        let row = gtk::ListBoxRow::new();
+        row.set_activatable(true);
+        if eve_window.is_active {
+            row.add_css_class("active-row");
+        }
+
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        root.set_margin_top(10);
+        root.set_margin_bottom(10);
+        root.set_margin_start(12);
+        root.set_margin_end(12);
+
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+
+        let name = gtk::Label::new(Some(&eve_window.character_name));
+        name.set_xalign(0.0);
+        name.add_css_class("heading");
+
+        let secondary = gtk::Label::new(Some(&format_secondary(eve_window)));
+        secondary.set_xalign(0.0);
+        secondary.add_css_class("dim-label");
+        secondary.set_wrap(true);
+
+        text.append(&name);
+        text.append(&secondary);
+
+        let active = gtk::Label::new(Some(if eve_window.is_active { "Active" } else { "" }));
+        active.add_css_class("accent");
+
+        let reorder = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let move_up = gtk::Button::with_label("Up");
+        move_up.set_sensitive(index > 0);
+        let move_down = gtk::Button::with_label("Down");
+        move_down.set_sensitive(index + 1 < window_count);
+        reorder.append(&move_up);
+        reorder.append(&move_down);
+
+        let focus = gtk::Button::with_label("Focus");
+        if eve_window.is_active {
+            focus.set_label("Focused");
+            focus.set_sensitive(false);
+        }
+
+        let layout_key = eve_window.layout_key();
+        let move_up_key = layout_key.clone();
+        let state = Rc::clone(self);
+        move_up.connect_clicked(move |_| state.move_client_order(&move_up_key, OrderMove::Up));
+
+        let move_down_key = layout_key;
+        let state = Rc::clone(self);
+        move_down
+            .connect_clicked(move |_| state.move_client_order(&move_down_key, OrderMove::Down));
+
+        let xid = eve_window.xid;
+        let state = Rc::clone(self);
+        focus.connect_clicked(move |_| state.focus_window(xid));
+
+        root.append(&text);
+        root.append(&active);
+        root.append(&reorder);
+        root.append(&focus);
+        row.set_child(Some(&root));
+
+        let xid = eve_window.xid;
+        let state = Rc::clone(self);
+        row.connect_activate(move |_| state.focus_window(xid));
+
+        row
+    }
+
+    fn ensure_client_order(&self, windows: &[EveWindow]) {
+        let mut config = self.config.borrow_mut();
+        let mut changed = false;
+
+        for eve_window in windows {
+            let layout_key = eve_window.layout_key();
+            if !config.client_order.contains(&layout_key) {
+                config.client_order.push(layout_key);
+                changed = true;
+            }
+        }
+
+        if changed {
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save client order");
+            }
+        }
+    }
+
+    fn sort_windows_by_client_order(&self, windows: &mut [EveWindow]) {
+        let config = self.config.borrow();
+        windows.sort_by_key(|window| {
+            config
+                .client_order
+                .iter()
+                .position(|key| key == &window.layout_key())
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    fn move_client_order(self: &Rc<Self>, layout_key: &str, direction: OrderMove) {
+        let Some(wm) = &self.wm else {
+            return;
+        };
+
+        let mut windows = match wm.scan_eve_windows() {
+            Ok(windows) => windows,
+            Err(error) => {
+                tracing::warn!(?error, "failed to scan before moving client order");
+                return;
+            }
+        };
+
+        self.ensure_client_order(&windows);
+        self.sort_windows_by_client_order(&mut windows);
+
+        let mut visible_order = windows
+            .iter()
+            .map(EveWindow::layout_key)
+            .collect::<Vec<_>>();
+        let Some(index) = visible_order.iter().position(|key| key == layout_key) else {
+            return;
+        };
+
+        let swap_index = match direction {
+            OrderMove::Up if index > 0 => index - 1,
+            OrderMove::Down if index + 1 < visible_order.len() => index + 1,
+            _ => return,
+        };
+        visible_order.swap(index, swap_index);
+        self.save_visible_client_order(visible_order);
+        self.refresh();
+    }
+
+    fn save_visible_client_order(&self, visible_order: Vec<String>) {
+        let mut config = self.config.borrow_mut();
+        let mut hidden_order = config
+            .client_order
+            .iter()
+            .filter(|key| !visible_order.contains(key))
+            .cloned()
+            .collect::<Vec<_>>();
+
+        config.client_order = visible_order;
+        config.client_order.append(&mut hidden_order);
+
+        if let Err(error) = config.save() {
+            tracing::warn!(?error, "failed to save client order");
+        }
+    }
+
+    fn reset_client_order(self: &Rc<Self>) {
+        {
+            let mut config = self.config.borrow_mut();
+            config.client_order.clear();
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to reset client order");
+            }
+        }
+
+        self.refresh();
+    }
+
+    fn run_hotkey_action(self: &Rc<Self>, action: HotkeyAction) {
+        match action {
+            HotkeyAction::Cycle(direction) => self.cycle_client(direction),
+            HotkeyAction::ToggleCards => {
+                let visible = self.config.borrow().show_cards;
+                self.set_cards_visible(!visible);
+            }
+        }
+    }
+
+    fn action_for_key(
+        &self,
+        key: gtk::gdk::Key,
+        modifiers: gtk::gdk::ModifierType,
+    ) -> Option<HotkeyAction> {
+        let config = self.config.borrow();
+        if hotkey_matches(&config.hotkeys.cycle_next, key, modifiers) {
+            return Some(HotkeyAction::Cycle(CycleDirection::Next));
+        }
+        if hotkey_matches(&config.hotkeys.cycle_previous, key, modifiers) {
+            return Some(HotkeyAction::Cycle(CycleDirection::Previous));
+        }
+        if hotkey_matches(&config.hotkeys.toggle_cards, key, modifiers) {
+            return Some(HotkeyAction::ToggleCards);
+        }
+
+        None
+    }
+
+    fn cycle_client(self: &Rc<Self>, direction: CycleDirection) {
+        let windows = match self.ordered_eve_windows() {
+            Ok(windows) => windows,
+            Err(error) => {
+                tracing::warn!(?error, "failed to scan before cycling clients");
+                return;
+            }
+        };
+
+        if windows.is_empty() {
+            return;
+        }
+
+        let active_index = windows.iter().position(|window| window.is_active);
+        let target_index = match (direction, active_index) {
+            (CycleDirection::Next, Some(index)) => (index + 1) % windows.len(),
+            (CycleDirection::Previous, Some(0)) => windows.len() - 1,
+            (CycleDirection::Previous, Some(index)) => index - 1,
+            (CycleDirection::Next, None) => 0,
+            (CycleDirection::Previous, None) => windows.len() - 1,
+        };
+
+        self.focus_window(windows[target_index].xid);
+    }
+
+    fn ordered_eve_windows(&self) -> anyhow::Result<Vec<EveWindow>> {
+        let Some(wm) = &self.wm else {
+            return Ok(Vec::new());
+        };
+
+        let mut windows = wm.scan_eve_windows()?;
+        self.ensure_client_order(&windows);
+        self.sort_windows_by_client_order(&mut windows);
+        Ok(windows)
+    }
+
+    fn sync_cards(self: &Rc<Self>, windows: &[EveWindow]) {
+        if !self.config.borrow().show_cards {
+            self.close_all_cards();
+            return;
+        }
+
+        let mut cards = self.cards.borrow_mut();
+        cards.retain(|key, card| {
+            let keep = windows.iter().any(|window| window.layout_key() == *key);
+            if !keep {
+                self.save_single_card_position(card);
+                card.close();
+            }
+            keep
+        });
+
+        for eve_window in windows {
+            let layout_key = eve_window.layout_key();
+            if let Some(card) = cards.get(&layout_key) {
+                card.update(eve_window);
+                continue;
+            }
+
+            let state = Rc::clone(self);
+            let on_focus: Rc<dyn Fn(u32)> = Rc::new(move |xid| state.focus_window(xid));
+            let card = ClientCard::new(
+                &self.app,
+                eve_window.clone(),
+                &self.config.borrow(),
+                on_focus,
+            );
+            let config = self.config.borrow();
+            card.set_card_size(config.card_width, config.card_height);
+            drop(config);
+            card.present();
+            self.restore_card_window(&card, eve_window);
+            cards.insert(layout_key, card);
+        }
+    }
+
+    fn focus_window(&self, xid: u32) {
+        if let Some(wm) = &self.wm {
+            if let Err(error) = wm.focus_window(xid) {
+                tracing::warn!(?error, xid, "failed to focus EVE window");
+            }
+            if self.config.borrow().minimize_inactive_clients {
+                self.minimize_inactive_clients(xid);
+            }
+        }
+    }
+
+    fn minimize_inactive_clients(&self, active_xid: u32) {
+        let Some(wm) = &self.wm else {
+            return;
+        };
+
+        let Ok(windows) = wm.scan_eve_windows() else {
+            return;
+        };
+
+        for eve_window in windows {
+            if eve_window.xid == active_xid || eve_window.is_minimized {
+                continue;
+            }
+
+            if let Err(error) = wm.minimize_window(eve_window.xid) {
+                tracing::debug!(
+                    ?error,
+                    xid = eve_window.xid,
+                    character = %eve_window.character_name,
+                    "failed to minimize inactive client"
+                );
+            }
+        }
+    }
+
+    fn restore_card_window(&self, card: &ClientCard, eve_window: &EveWindow) {
+        if self.wm.is_none() {
+            return;
+        }
+
+        let title = card.title().to_string();
+        let layout_key = card.layout_key().to_string();
+        let position = self
+            .config
+            .borrow()
+            .layout_positions
+            .get(&layout_key)
+            .map(|position| (position.x, position.y))
+            .unwrap_or_else(|| default_card_position(eve_window.xid));
+        let config = self.config.borrow();
+        let safe_position =
+            ensure_position_visible(position, config.card_width, config.card_height)
+                .unwrap_or(position);
+        drop(config);
+        let always_on_top = self.config.borrow().always_on_top;
+
+        if safe_position != position {
+            let mut config = self.config.borrow_mut();
+            config.layout_positions.insert(
+                layout_key,
+                SavedPosition {
+                    x: safe_position.0,
+                    y: safe_position.1,
+                },
+            );
+            if let Err(error) = config.save() {
+                tracing::debug!(?error, "failed to save monitor-safe card position");
+            }
+        }
+
+        schedule_card_placement(title, safe_position, always_on_top, 0);
+    }
+
+    fn save_card_positions(&self) {
+        if self.wm.is_none() {
+            return;
+        }
+
+        let mut config = self.config.borrow_mut();
+        for card in self.cards.borrow().values() {
+            if let Some(position) = self.card_position(card) {
+                config.layout_positions.insert(
+                    card.layout_key().to_string(),
+                    SavedPosition {
+                        x: position.0,
+                        y: position.1,
+                    },
+                );
+            }
+        }
+
+        if let Err(error) = config.save() {
+            tracing::debug!(?error, "failed to save card positions");
+        }
+    }
+
+    fn save_single_card_position(&self, card: &ClientCard) {
+        let Some((x, y)) = self.card_position(card) else {
+            return;
+        };
+
+        let mut config = self.config.borrow_mut();
+        config
+            .layout_positions
+            .insert(card.layout_key().to_string(), SavedPosition { x, y });
+        if let Err(error) = config.save() {
+            tracing::debug!(?error, "failed to save card position");
+        }
+    }
+
+    fn card_position(&self, card: &ClientCard) -> Option<(i32, i32)> {
+        let wm = self.wm.as_ref()?;
+        let card_xid = wm.find_window_by_title(card.title()).ok().flatten()?;
+        wm.window_position(card_xid).ok()
+    }
+
+    fn set_cards_always_on_top(&self, enabled: bool) {
+        {
+            let mut config = self.config.borrow_mut();
+            config.always_on_top = enabled;
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save always-on-top setting");
+            }
+        }
+
+        self.apply_card_window_state();
+    }
+
+    fn set_cards_visible(self: &Rc<Self>, enabled: bool) {
+        {
+            let mut config = self.config.borrow_mut();
+            config.show_cards = enabled;
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save card visibility setting");
+            }
+        }
+
+        if enabled {
+            self.refresh();
+        } else {
+            self.save_card_positions();
+            self.close_all_cards();
+        }
+    }
+
+    fn set_minimize_inactive_clients(&self, enabled: bool) {
+        let mut config = self.config.borrow_mut();
+        config.minimize_inactive_clients = enabled;
+        if let Err(error) = config.save() {
+            tracing::warn!(?error, "failed to save inactive-client minimize setting");
+        }
+    }
+
+    fn set_hotkey(&self, binding: HotkeyBinding, value: &str) {
+        let mut config = self.config.borrow_mut();
+        let value = value.trim().to_string();
+
+        match binding {
+            HotkeyBinding::CycleNext => config.hotkeys.cycle_next = value,
+            HotkeyBinding::CyclePrevious => config.hotkeys.cycle_previous = value,
+            HotkeyBinding::ToggleCards => config.hotkeys.toggle_cards = value,
+        }
+
+        if let Err(error) = config.save() {
+            tracing::warn!(?error, "failed to save hotkey setting");
+        }
+
+        self.update_global_hotkeys(&config);
+    }
+
+    fn update_global_hotkeys(&self, config: &AppConfig) {
+        let Ok(mut bindings) = self.global_hotkeys.lock() else {
+            return;
+        };
+
+        *bindings = GlobalHotkeyBindings::from_config(config);
+    }
+
+    fn set_active_border_color(&self, color: String) {
+        {
+            let mut config = self.config.borrow_mut();
+            config.active_border_color = color;
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save active border color");
+            }
+
+            reload_css(&self.css_provider, &config.active_border_color);
+        }
+    }
+
+    fn set_card_width(&self, width: i32) {
+        let width = width.max(160);
+        {
+            let mut config = self.config.borrow_mut();
+            config.card_width = width;
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save card width");
+            }
+        }
+        self.apply_card_size();
+    }
+
+    fn set_card_height(&self, height: i32) {
+        let height = height.max(56);
+        {
+            let mut config = self.config.borrow_mut();
+            config.card_height = height;
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save card height");
+            }
+        }
+        self.apply_card_size();
+    }
+
+    fn set_scan_interval(self: &Rc<Self>, scan_interval_ms: u64) {
+        let scan_interval_ms = scan_interval_ms.max(500);
+        {
+            let mut config = self.config.borrow_mut();
+            config.scan_interval_ms = scan_interval_ms;
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save scan interval");
+            }
+        }
+        self.restart_scan_timer();
+    }
+
+    fn set_logging_enabled(&self, enabled: bool) {
+        {
+            let mut config = self.config.borrow_mut();
+            config.logging_enabled = enabled;
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save logging setting");
+            }
+        }
+
+        logging::set_enabled(enabled);
+        tracing::info!(enabled, "file logging setting changed");
+    }
+
+    fn set_log_retention_days(&self, days: u64) {
+        let days = match days {
+            1 | 7 | 15 | 30 => days,
+            _ => 7,
+        };
+
+        {
+            let mut config = self.config.borrow_mut();
+            config.log_retention_days = days;
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save log retention setting");
+            }
+        }
+
+        if let Err(error) = logging::cleanup_old_logs(days) {
+            tracing::warn!(?error, days, "failed to clean old log files");
+        }
+    }
+
+    fn reset_card_positions(self: &Rc<Self>) {
+        self.save_card_positions();
+
+        {
+            let mut config = self.config.borrow_mut();
+            config.layout_positions.clear();
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to reset card positions");
+            }
+        }
+
+        let windows = self
+            .wm
+            .as_ref()
+            .and_then(|wm| wm.scan_eve_windows().ok())
+            .unwrap_or_default();
+
+        for eve_window in &windows {
+            if let Some(card) = self.cards.borrow().get(&eve_window.layout_key()) {
+                let position = default_card_position(eve_window.xid);
+                schedule_card_placement(
+                    card.title().to_string(),
+                    position,
+                    self.config.borrow().always_on_top,
+                    0,
+                );
+            }
+        }
+    }
+
+    fn apply_card_size(&self) {
+        let config = self.config.borrow();
+        for card in self.cards.borrow().values() {
+            card.set_card_size(config.card_width, config.card_height);
+        }
+    }
+
+    fn restart_scan_timer(self: &Rc<Self>) {
+        if let Some(source) = self.scan_source.borrow_mut().take() {
+            source.remove();
+        }
+
+        let interval = self.config.borrow().scan_interval_ms;
+        let timer_state = Rc::clone(self);
+        let source = gtk::glib::timeout_add_local(Duration::from_millis(interval), move || {
+            timer_state.refresh();
+            gtk::glib::ControlFlow::Continue
+        });
+        *self.scan_source.borrow_mut() = Some(source);
+    }
+
+    fn apply_card_window_state(&self) {
+        let Some(wm) = &self.wm else {
+            return;
+        };
+
+        let always_on_top = self.config.borrow().always_on_top;
+        for card in self.cards.borrow().values() {
+            let Ok(Some(card_xid)) = wm.find_window_by_title(card.title()) else {
+                continue;
+            };
+            if let Err(error) = wm.set_always_on_top(card_xid, always_on_top) {
+                tracing::debug!(
+                    ?error,
+                    eve_xid = card.xid(),
+                    "failed to apply card window state"
+                );
+            }
+        }
+    }
+
+    fn close_all_cards(&self) {
+        for card in self.cards.borrow().values() {
+            card.close();
+        }
+        self.cards.borrow_mut().clear();
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.save_card_positions();
+        if let Err(error) = self.config.borrow().save() {
+            tracing::warn!(?error, "failed to save layout");
+        }
+    }
+}
+
+fn format_secondary(eve_window: &EveWindow) -> String {
+    let pid = eve_window
+        .pid
+        .map(|pid| format!("PID {pid}"))
+        .unwrap_or_else(|| "PID unknown".to_string());
+    let minimized = if eve_window.is_minimized {
+        "Minimized"
+    } else {
+        "Visible"
+    };
+
+    format!("{} - {} - XID {}", eve_window.raw_title, pid, minimized)
+}
+
+fn settings_grid() -> gtk::Grid {
+    let grid = gtk::Grid::new();
+    grid.set_column_spacing(12);
+    grid.set_row_spacing(10);
+    grid.set_margin_top(12);
+    grid.set_margin_bottom(12);
+    grid.set_margin_start(12);
+    grid.set_margin_end(12);
+    grid
+}
+
+fn hotkey_entry(value: &str) -> gtk::Entry {
+    let entry = gtk::Entry::new();
+    entry.set_text(value);
+    entry.set_editable(false);
+    entry.set_placeholder_text(Some("Press shortcut"));
+    entry
+}
+
+fn install_hotkey_capture(entry: &gtk::Entry, state: Rc<State>, binding: HotkeyBinding) {
+    let controller = gtk::EventControllerKey::new();
+    let capture_entry = entry.clone();
+    controller.connect_key_pressed(move |_, key, _, modifiers| {
+        if is_clear_hotkey_key(key) {
+            capture_entry.set_text("");
+            state.set_hotkey(binding, "");
+            return gtk::glib::Propagation::Stop;
+        }
+
+        let Some(hotkey) = hotkey_string_from_event(key, modifiers) else {
+            return gtk::glib::Propagation::Stop;
+        };
+
+        capture_entry.set_text(&hotkey);
+        state.set_hotkey(binding, &hotkey);
+        gtk::glib::Propagation::Stop
+    });
+    entry.add_controller(controller);
+}
+
+fn install_hotkey_controller(window: &gtk::ApplicationWindow, state: Rc<State>) {
+    let controller = gtk::EventControllerKey::new();
+    controller.connect_key_pressed(move |_, key, _, modifiers| {
+        let Some(action) = state.action_for_key(key, modifiers) else {
+            return gtk::glib::Propagation::Proceed;
+        };
+
+        state.run_hotkey_action(action);
+        gtk::glib::Propagation::Stop
+    });
+    window.add_controller(controller);
+}
+
+impl GlobalHotkeyBindings {
+    fn from_config(config: &AppConfig) -> Self {
+        Self {
+            cycle_next: config.hotkeys.cycle_next.clone(),
+            cycle_previous: config.hotkeys.cycle_previous.clone(),
+            toggle_cards: config.hotkeys.toggle_cards.clone(),
+        }
+    }
+
+    fn action_for_event(&self, keysym: u32, modifiers: ModMask) -> Option<HotkeyAction> {
+        if hotkey_spec_matches(&self.cycle_next, keysym, modifiers) {
+            return Some(HotkeyAction::Cycle(CycleDirection::Next));
+        }
+        if hotkey_spec_matches(&self.cycle_previous, keysym, modifiers) {
+            return Some(HotkeyAction::Cycle(CycleDirection::Previous));
+        }
+        if hotkey_spec_matches(&self.toggle_cards, keysym, modifiers) {
+            return Some(HotkeyAction::ToggleCards);
+        }
+
+        None
+    }
+}
+
+fn run_global_hotkey_listener(
+    bindings: Arc<Mutex<GlobalHotkeyBindings>>,
+    sender: mpsc::Sender<HotkeyAction>,
+) -> anyhow::Result<()> {
+    let (conn, screen_num) = RustConnection::connect(None)?;
+    let root = conn.setup().roots[screen_num].root;
+    let mut grabbed = Vec::new();
+    let mut active_bindings = GlobalHotkeyBindings::default();
+
+    loop {
+        let current_bindings = bindings
+            .lock()
+            .map_err(|_| anyhow::anyhow!("global hotkey bindings lock poisoned"))?
+            .clone();
+        if current_bindings != active_bindings {
+            grabbed = rebuild_global_hotkey_grabs(&conn, root, &current_bindings, &grabbed)?;
+            active_bindings = current_bindings;
+        }
+
+        let Some(event) = conn.poll_for_event()? else {
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        };
+
+        if let Event::KeyPress(event) = event {
+            let Some(keysym) = keysym_for_keycode(&conn, event.detail)? else {
+                continue;
+            };
+
+            let Ok(bindings) = bindings.lock() else {
+                continue;
+            };
+            let Some(action) =
+                bindings.action_for_event(keysym, ModMask::from(u16::from(event.state)))
+            else {
+                continue;
+            };
+
+            if sender.send(action).is_err() {
+                return Ok(());
+            }
+            let _ = conn.allow_events(Allow::REPLAY_KEYBOARD, event.time);
+            let _ = conn.flush();
+        }
+    }
+}
+
+fn rebuild_global_hotkey_grabs(
+    conn: &RustConnection,
+    root: u32,
+    bindings: &GlobalHotkeyBindings,
+    grabbed: &[(Keycode, ModMask)],
+) -> anyhow::Result<Vec<(Keycode, ModMask)>> {
+    for (keycode, modifiers) in grabbed {
+        let _ = conn.ungrab_key(*keycode, root, *modifiers);
+    }
+
+    let specs = [
+        parse_hotkey_spec(&bindings.cycle_next),
+        parse_hotkey_spec(&bindings.cycle_previous),
+        parse_hotkey_spec(&bindings.toggle_cards),
+    ];
+
+    let mut grabbed = Vec::new();
+    for spec in specs.into_iter().flatten() {
+        for keycode in keycodes_for_keysym(conn, spec.keysym)? {
+            for modifiers in grab_modifier_variants(spec.modifiers) {
+                if grabbed.contains(&(keycode, modifiers)) {
+                    continue;
+                }
+
+                if let Err(error) = conn.grab_key(
+                    false,
+                    root,
+                    modifiers,
+                    keycode,
+                    GrabMode::ASYNC,
+                    GrabMode::SYNC,
+                ) {
+                    tracing::warn!(
+                        ?error,
+                        keycode,
+                        keysym = spec.keysym,
+                        "failed to grab global hotkey"
+                    );
+                    continue;
+                }
+
+                grabbed.push((keycode, modifiers));
+            }
+        }
+    }
+
+    conn.flush()?;
+    Ok(grabbed)
+}
+
+fn keycodes_for_keysym(conn: &RustConnection, keysym: u32) -> anyhow::Result<Vec<Keycode>> {
+    let setup = conn.setup();
+    let first = setup.min_keycode;
+    let count = setup.max_keycode - setup.min_keycode + 1;
+    let mapping = conn.get_keyboard_mapping(first, count)?.reply()?;
+    let per_keycode = usize::from(mapping.keysyms_per_keycode);
+    let mut keycodes = Vec::new();
+
+    for (index, keysyms) in mapping.keysyms.chunks(per_keycode).enumerate() {
+        if keysyms.contains(&keysym) {
+            keycodes.push(first + index as u8);
+        }
+    }
+
+    Ok(keycodes)
+}
+
+fn keysym_for_keycode(conn: &RustConnection, keycode: Keycode) -> anyhow::Result<Option<u32>> {
+    let mapping = conn.get_keyboard_mapping(keycode, 1)?.reply()?;
+    Ok(mapping.keysyms.into_iter().find(|keysym| *keysym != 0))
+}
+
+fn hotkey_string_from_event(
+    key: gtk::gdk::Key,
+    modifiers: gtk::gdk::ModifierType,
+) -> Option<String> {
+    let key_label = hotkey_key_label(key)?;
+    let mut parts = Vec::new();
+
+    if modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+        parts.push("Ctrl".to_string());
+    }
+    if modifiers.contains(gtk::gdk::ModifierType::ALT_MASK) {
+        parts.push("Alt".to_string());
+    }
+    if modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+        parts.push("Shift".to_string());
+    }
+    if modifiers.contains(gtk::gdk::ModifierType::SUPER_MASK)
+        || modifiers.contains(gtk::gdk::ModifierType::META_MASK)
+    {
+        parts.push("Super".to_string());
+    }
+
+    parts.push(key_label);
+    Some(parts.join("+"))
+}
+
+fn hotkey_key_label(key: gtk::gdk::Key) -> Option<String> {
+    let name = key.name().map(|name| name.to_string()).unwrap_or_default();
+    let normalized_name = normalize_hotkey_part(&name);
+    if matches!(
+        normalized_name.as_str(),
+        "shiftl"
+            | "shiftr"
+            | "controll"
+            | "controlr"
+            | "altl"
+            | "altr"
+            | "superl"
+            | "superr"
+            | "metal"
+            | "metar"
+            | "isolevel3shift"
+    ) {
+        return None;
+    }
+
+    if let Some(character) = key.to_unicode() {
+        if !character.is_control() && character != '+' && !character.is_whitespace() {
+            return Some(character.to_string());
+        }
+    }
+
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn is_clear_hotkey_key(key: gtk::gdk::Key) -> bool {
+    key.name()
+        .map(|name| {
+            matches!(
+                normalize_hotkey_part(&name).as_str(),
+                "backspace" | "delete" | "escape"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn parse_hotkey_spec(binding: &str) -> Option<HotkeySpec> {
+    let mut modifiers = ModMask::from(0_u16);
+    let mut key = None;
+
+    for part in binding.split('+') {
+        let normalized = normalize_hotkey_part(part);
+        if normalized.is_empty() {
+            continue;
+        }
+
+        match normalized.as_str() {
+            "ctrl" | "control" => modifiers |= ModMask::CONTROL,
+            "alt" => modifiers |= ModMask::M1,
+            "shift" => modifiers |= ModMask::SHIFT,
+            "super" | "meta" | "win" | "windows" => modifiers |= ModMask::M4,
+            _ => key = Some(part.trim().to_string()),
+        }
+    }
+
+    let keysym = binding_key_to_keysym(&key?)?;
+    Some(HotkeySpec { keysym, modifiers })
+}
+
+fn hotkey_spec_matches(binding: &str, keysym: u32, modifiers: ModMask) -> bool {
+    let Some(spec) = parse_hotkey_spec(binding) else {
+        return false;
+    };
+
+    spec.keysym == keysym && normalize_x11_modifiers(modifiers) == spec.modifiers
+}
+
+fn hotkey_matches(binding: &str, key: gtk::gdk::Key, modifiers: gtk::gdk::ModifierType) -> bool {
+    let Some(spec) = parse_hotkey_spec(binding) else {
+        return false;
+    };
+
+    key_to_keysym(key) == Some(spec.keysym) && gdk_modifiers_to_modmask(modifiers) == spec.modifiers
+}
+
+fn binding_key_to_keysym(key: &str) -> Option<u32> {
+    if key.chars().count() == 1 {
+        return key.chars().next().map(u32::from);
+    }
+
+    gtk::gdk::Key::from_name(key).map(|key| key.into_glib())
+}
+
+fn key_to_keysym(key: gtk::gdk::Key) -> Option<u32> {
+    key.to_unicode()
+        .map(u32::from)
+        .or_else(|| Some(key.into_glib()))
+}
+
+fn normalize_hotkey_part(value: &str) -> String {
+    value
+        .trim()
+        .to_ascii_lowercase()
+        .replace(' ', "")
+        .replace('_', "")
+        .replace('-', "")
+}
+
+fn normalize_x11_modifiers(modifiers: ModMask) -> ModMask {
+    let mut normalized = ModMask::from(0_u16);
+    if modmask_contains(modifiers, ModMask::SHIFT) {
+        normalized |= ModMask::SHIFT;
+    }
+    if modmask_contains(modifiers, ModMask::CONTROL) {
+        normalized |= ModMask::CONTROL;
+    }
+    if modmask_contains(modifiers, ModMask::M1) {
+        normalized |= ModMask::M1;
+    }
+    if modmask_contains(modifiers, ModMask::M4) {
+        normalized |= ModMask::M4;
+    }
+    normalized
+}
+
+fn gdk_modifiers_to_modmask(modifiers: gtk::gdk::ModifierType) -> ModMask {
+    let mut mask = ModMask::from(0_u16);
+    if modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+        mask |= ModMask::SHIFT;
+    }
+    if modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+        mask |= ModMask::CONTROL;
+    }
+    if modifiers.contains(gtk::gdk::ModifierType::ALT_MASK) {
+        mask |= ModMask::M1;
+    }
+    if modifiers.contains(gtk::gdk::ModifierType::SUPER_MASK)
+        || modifiers.contains(gtk::gdk::ModifierType::META_MASK)
+    {
+        mask |= ModMask::M4;
+    }
+    mask
+}
+
+fn grab_modifier_variants(modifiers: ModMask) -> [ModMask; 4] {
+    [
+        modifiers,
+        modifiers | ModMask::LOCK,
+        modifiers | ModMask::M2,
+        modifiers | ModMask::LOCK | ModMask::M2,
+    ]
+}
+
+fn modmask_contains(mask: ModMask, flag: ModMask) -> bool {
+    u16::from(mask) & u16::from(flag) != 0
+}
+
+fn format_client_count(count: usize) -> String {
+    match count {
+        0 => "No clients detected".to_string(),
+        1 => "1 client detected".to_string(),
+        count => format!("{count} clients detected"),
+    }
+}
+
+fn default_card_position(xid: u32) -> (i32, i32) {
+    let offset = (xid % 8) as i32 * 28;
+    (48 + offset, 96 + offset)
+}
+
+fn ensure_position_visible(position: (i32, i32), width: i32, height: i32) -> Option<(i32, i32)> {
+    let display = gtk::gdk::Display::default()?;
+    let monitors = display.monitors();
+    let mut fallback = None;
+
+    for index in 0..monitors.n_items() {
+        let Some(item) = monitors.item(index) else {
+            continue;
+        };
+        let Ok(monitor) = item.downcast::<gtk::gdk::Monitor>() else {
+            continue;
+        };
+
+        let geometry = monitor.geometry();
+        let margin = 12;
+        let min_x = geometry.x() + margin;
+        let min_y = geometry.y() + margin;
+        let max_x = (geometry.x() + geometry.width() - width - margin).max(min_x);
+        let max_y = (geometry.y() + geometry.height() - height - margin).max(min_y);
+
+        if fallback.is_none() {
+            fallback = Some((min_x, min_y));
+        }
+
+        let visible_x =
+            position.0 + width > geometry.x() && position.0 < geometry.x() + geometry.width();
+        let visible_y =
+            position.1 + height > geometry.y() && position.1 < geometry.y() + geometry.height();
+        if visible_x && visible_y {
+            return Some((
+                position.0.clamp(min_x, max_x),
+                position.1.clamp(min_y, max_y),
+            ));
+        }
+    }
+
+    fallback
+}
+
+fn schedule_card_placement(title: String, position: (i32, i32), always_on_top: bool, attempt: u8) {
+    gtk::glib::timeout_add_local_once(Duration::from_millis(100), move || {
+        match X11WindowManager::connect() {
+            Ok(wm) => match wm.find_window_by_title(&title) {
+                Ok(Some(card_xid)) => {
+                    if let Err(error) = wm.move_window(card_xid, position.0, position.1) {
+                        tracing::debug!(?error, "failed to restore card position");
+                    }
+                    if let Err(error) = wm.set_always_on_top(card_xid, always_on_top) {
+                        tracing::debug!(?error, "failed to set card always-on-top");
+                    }
+                }
+                Ok(None) if attempt < 20 => {
+                    schedule_card_placement(title, position, always_on_top, attempt + 1);
+                }
+                Ok(None) => tracing::debug!(title, "card window not found"),
+                Err(error) => tracing::debug!(?error, "failed to find card window"),
+            },
+            Err(error) => tracing::debug!(?error, "failed to reconnect to X11 for card placement"),
+        }
+    });
+}
+
+fn parse_config_color(color: &str) -> gtk::gdk::RGBA {
+    gtk::gdk::RGBA::parse(color).unwrap_or(gtk::gdk::RGBA::new(0.22, 1.0, 0.08, 1.0))
+}
+
+fn rgba_to_css(color: &gtk::gdk::RGBA) -> String {
+    format!(
+        "rgba({:.0}, {:.0}, {:.0}, {:.3})",
+        color.red() * 255.0,
+        color.green() * 255.0,
+        color.blue() * 255.0,
+        color.alpha()
+    )
+}
+
+fn install_css(active_border_color: &str) -> gtk::CssProvider {
+    let provider = gtk::CssProvider::new();
+    reload_css(&provider, active_border_color);
+
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+
+    provider
+}
+
+fn reload_css(provider: &gtk::CssProvider, active_border_color: &str) {
+    let active_border_color = if gtk::gdk::RGBA::parse(active_border_color).is_ok() {
+        active_border_color
+    } else {
+        "#39ff14"
+    };
+
+    let css = "
+        .client-card {
+            background: rgba(18, 20, 24, 0.92);
+            border: 2px solid rgba(255, 255, 255, 0.24);
+            border-radius: 8px;
+            padding: 8px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
+        }
+        .client-card.active {
+            border-color: ACTIVE_BORDER_COLOR;
+        }
+        .accent {
+            color: @accent_color;
+            font-weight: 700;
+        }
+        row.active-row {
+            border-left: 3px solid @accent_color;
+        }
+        "
+    .replace("ACTIVE_BORDER_COLOR", active_border_color);
+
+    provider.load_from_data(&css);
+}
