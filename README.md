@@ -2,16 +2,24 @@
 
 FleetPeek is a lightweight Linux desktop app for EVE Online multiboxing. It is intended as a Linux Mint/X11-first alternative to the client switching parts of EVE-O Preview.
 
-Milestone 1 is deliberately static:
+FleetPeek detects running EVE Online client windows, shows each character in a GTK4 main window, creates movable floating client cards, and lets you focus or cycle clients in a saved order. It does not broadcast input, mirror input, automate gameplay, or send commands to multiple clients at once.
 
-- Detect running EVE Online client windows.
-- Show each detected client in a small GTK4 UI.
-- Extract character names from titles like `EVE - Character Name`.
-- Focus and raise a selected EVE client when a row or card is clicked.
-- Create simple static card windows for each client.
-- Keep the code ready for a future low-FPS preview engine.
+FleetPeek does not implement live previews yet. Capture is intentionally deferred so the current version stays responsive and avoids adding load to game clients.
 
-FleetPeek does not implement live previews yet. Capture is intentionally deferred so the first version stays responsive and avoids adding load to game clients. FleetPeek also does not broadcast input, mirror input, or automate multiple clients at once.
+## Current Features
+
+- Detects EVE client windows with titles like `EVE - Character Name`.
+- Ignores launcher/helper/generic EVE windows until a real character window appears.
+- Shows detected clients in the main window.
+- Lets users reorder clients for future hotkey cycling.
+- Focuses and raises a selected EVE client.
+- Shows floating, borderless, draggable client cards.
+- Saves card positions between runs.
+- Supports active-client border color, card size, opacity, compact/detailed mode, and always-on-top controls.
+- Supports global hotkeys for cycle next, cycle previous, and toggle cards.
+- Restricts global hotkey actions to FleetPeek/EVE context so hotkeys do not fire while unrelated applications are active.
+- Provides Diagnostics with detected clients, ignored windows, config/log paths, and hotkey grab status.
+- Optional file logging with retention controls.
 
 ## Target Platform
 
@@ -30,7 +38,7 @@ The app uses:
 
 - Rust
 - GTK4
-- `x11rb` for X11 window discovery and focusing
+- `x11rb` for X11 window discovery, focusing, movement, and hotkey grabs
 - `serde`/`serde_json` for config
 - `tracing` for diagnostics
 
@@ -41,11 +49,29 @@ cargo build
 cargo run
 ```
 
+To run tests:
+
+```sh
+cargo test
+```
+
+To run the standard local verification pass:
+
+```sh
+scripts/check.sh
+```
+
 Config is stored at:
 
 ```text
 ~/.config/fleetpeek/config.json
 ```
+
+The `~` prefix means `$HOME`, so the full path depends on the Linux username running FleetPeek.
+
+## License
+
+FleetPeek is open source under the MIT license. See `LICENSE`.
 
 Default config:
 
@@ -56,27 +82,110 @@ Default config:
   "show_character_names": true,
   "card_width": 260,
   "card_height": 80,
+  "card_opacity": 1.0,
+  "card_display_mode": "detailed",
   "active_border_color": "#39ff14",
   "scan_interval_ms": 2000,
   "logging_enabled": false,
   "log_retention_days": 7,
+  "minimize_inactive_clients": false,
+  "hotkeys": {
+    "cycle_next": "",
+    "cycle_previous": "",
+    "toggle_cards": ""
+  },
+  "client_order": [],
   "layout_positions": {}
 }
 ```
 
-The main window has a `Settings` button that opens controls for showing/hiding floating cards, keeping cards on top, changing the active client border color, changing card width/height, changing the scan interval, enabling/disabling log files, changing log retention, and resetting saved card positions.
+## Settings
+
+Use the `Settings` button in the main window to configure:
+
+- Floating card visibility.
+- Whether cards stay on top.
+- Active client border color.
+- Card width, height, opacity, and compact/detailed display mode.
+- Cycle next, cycle previous, and toggle cards hotkeys.
+- Logging enabled/disabled.
+- Log retention.
+- Scan interval.
+- Whether inactive EVE clients should be minimized when focusing another client.
+- Reset client order.
+- Reset card positions.
+
+## Hotkeys
+
+Use `Settings > Hotkeys` to configure keybindings. Click a hotkey field, press the desired key combination, and FleetPeek saves it immediately.
+
+Supported examples:
+
+```text
+.
+Ctrl+.
+Alt+F1
+Shift+F2
+Super+Space
+Ctrl+Alt+N
+```
+
+Supported modifiers:
+
+- `Ctrl` or `Control`
+- `Alt`
+- `Shift`
+- `Super`, `Meta`, `Win`, or `Windows`
+
+To clear a hotkey, use the `Clear` button beside that hotkey. You can also focus the hotkey field and press Backspace, Delete, or Escape.
+
+Global hotkeys only run when an EVE client or FleetPeek card is active. This helps prevent FleetPeek from cycling clients while you are typing or using another application. FleetPeek also replays grabbed keys back to the desktop, so a hotkey such as `.` can still type a period in other applications.
+
+Use the app's `Help` button for an in-app hotkey reference.
+
+## Diagnostics
+
+Use the `Diagnostics` button to view:
+
+- Last scan status.
+- X11 availability.
+- Config path.
+- Log path.
+- Hotkey grab status.
+- Duplicate hotkey warnings.
+- Saved client order.
+- Detected EVE clients.
+- Ignored EVE-ish windows and rejection reasons.
+
+Use `Copy diagnostics` when reporting bugs. Review the copied text before sharing it publicly because it may include character names.
 
 ## Log Files
 
-When the `Log files` setting is enabled, FleetPeek writes logs under the current user's home directory:
+When the `Write log files` setting is enabled, FleetPeek writes logs under the current user's home directory:
 
 ```text
 ~/.local/state/fleetpeek/logs/
 ```
 
-The `~` prefix means `$HOME`, so the full path depends on the Linux username running FleetPeek.
+The retention control supports 1, 7, 15, and 30 days. Old logs are cleaned according to the selected retention setting.
 
-The retention control supports 1, 7, 15, and 30 days.
+## Privacy Considerations
+
+FleetPeek is a local desktop application. It does not intentionally send logs, diagnostics, character names, window titles, or configuration data to any remote server.
+
+Logs and diagnostics can include:
+
+- EVE character names from window titles.
+- Window titles for detected or ignored EVE-ish windows.
+- X11 window IDs.
+- Process IDs when available.
+- Config and log paths.
+- Hotkey settings and hotkey grab status.
+- Scan and window-management errors.
+
+This matters because EVE character names can identify your accounts, corporations, activities, or play habits. If you share logs or diagnostics publicly, redact any character names or paths you want to keep private.
+
+You can reduce stored diagnostic data by leaving file logging disabled. Logging is disabled by default.
 
 ## Troubleshooting
 
@@ -84,7 +193,10 @@ The retention control supports 1, 7, 15, and 30 days.
 - EVE windows may not appear until character selection/login has completed and the title resolves to `EVE - Character Name`.
 - Launcher windows are ignored, including `EVE Launcher`, `launcher.exe`, and `QtWebEngine` windows.
 - Generic titles such as `EVE` or `EVE Online` are ignored until the actual character window title appears.
-- If no clients appear, run with logs enabled:
+- If a hotkey does not work, open Diagnostics and check hotkey grab status.
+- If no clients appear, enable logs in Settings and use Diagnostics to check ignored EVE-ish windows.
+
+For extra terminal output while developing:
 
 ```sh
 RUST_LOG=fleetpeek=debug cargo run
@@ -92,6 +204,76 @@ RUST_LOG=fleetpeek=debug cargo run
 
 Debug logs include likely EVE-related windows that were ignored during scanning, with rejection reasons such as launcher/helper window, generic title, or missing `EVE - ` prefix.
 
+## Bug Reports
+
+Open an issue with enough context for someone else to reproduce or diagnose the problem.
+
+Forgejo-friendly issue templates are available under `.forgejo/issue_template/`.
+
+Helpful details include:
+
+- What you were doing when the bug occurred.
+- What you expected to happen.
+- What actually happened.
+- Your Linux distribution and version.
+- Your desktop environment, such as KDE, GNOME, Xfce, Cinnamon, or another environment.
+- Whether you are using X11/Xorg or Wayland.
+- How you installed or ran FleetPeek, such as `cargo run`, AppImage, or Flatpak.
+- How EVE is running, such as Steam, Proton, Lutris, Wine, or another setup.
+- Relevant log output.
+- Copied diagnostics from the app.
+- Screenshots if the issue is visual.
+
+Logs and diagnostics may contain character names. Redact any names you want to keep private before posting publicly.
+
+## Contributing
+
+Contributions are welcome. Good contributions for this project include bug fixes, desktop-environment compatibility notes, packaging work, documentation improvements, diagnostics improvements, and focused UI polish.
+
+Before opening a larger change, consider opening an issue or discussion so the approach can be agreed on first.
+
+For code changes:
+
+- Keep changes focused.
+- Preserve the X11-first behavior unless the change is explicitly about another display environment.
+- Avoid adding gameplay automation, input broadcasting, or multi-client command mirroring.
+- Run formatting and tests before submitting:
+
+```sh
+cargo fmt --check
+cargo test
+```
+
+If your change improves the project, please share it back so the wider EVE Linux community can benefit.
+
+## Packaging Roadmap
+
+FleetPeek currently runs from source with `cargo run`.
+
+Basic Linux desktop integration files are available under `data/`:
+
+- `data/com.github.fleetpeek.desktop`
+- `data/metainfo/com.github.fleetpeek.metainfo.xml`
+- `data/icons/hicolor/scalable/apps/com.github.fleetpeek.svg`
+
+Manual local install notes are in `packaging/README.md`.
+
+Helper scripts are available for local packaging checks:
+
+```sh
+scripts/build-release.sh
+scripts/install-local.sh
+scripts/uninstall-local.sh
+```
+
+Planned packaging work:
+
+- AppImage build.
+- Flatpak manifest.
+- System tray integration with a right-click menu for show/hide, settings, card visibility, and quit.
+
+AppImage will likely be the simpler first portable package. Flatpak may need additional care for X11 access, window control, and sandbox permissions.
+
 ## Preview Roadmap
 
-The `preview` module currently contains only scheduler data and TODOs. Future live preview support should use an efficient X11 capture path, stagger updates across clients, pause minimized clients, and avoid tight polling loops.
+The `preview` module currently contains scheduler data and TODOs. Future live preview support should use an efficient X11 capture path, stagger updates across clients, pause minimized clients, and avoid tight polling loops.

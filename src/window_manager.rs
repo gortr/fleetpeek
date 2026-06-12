@@ -19,6 +19,14 @@ pub struct X11WindowManager {
 }
 
 #[derive(Clone, Debug)]
+pub struct IgnoredWindow {
+    pub xid: Window,
+    pub pid: Option<u32>,
+    pub title: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
 struct Atoms {
     net_client_list: Atom,
     net_wm_name: Atom,
@@ -81,6 +89,36 @@ impl X11WindowManager {
         });
 
         Ok(windows)
+    }
+
+    pub fn scan_ignored_eve_windows(&self) -> Result<Vec<IgnoredWindow>> {
+        let mut ignored = Vec::new();
+
+        for xid in self.top_level_windows()? {
+            let Some(title) = self.window_title(xid)? else {
+                continue;
+            };
+            let Some(reason) = eve_client_rejection_reason(&title) else {
+                continue;
+            };
+            if !should_log_rejected_window(&title) {
+                continue;
+            }
+
+            ignored.push(IgnoredWindow {
+                xid,
+                pid: self.window_pid(xid)?,
+                title,
+                reason: reason.as_str().to_string(),
+            });
+        }
+
+        ignored.sort_by(|left, right| {
+            left.title
+                .to_ascii_lowercase()
+                .cmp(&right.title.to_ascii_lowercase())
+        });
+        Ok(ignored)
     }
 
     pub fn focus_window(&self, xid: Window) -> Result<()> {

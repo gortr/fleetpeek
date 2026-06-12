@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
     sync::{mpsc, Arc, Mutex},
     thread,
@@ -19,7 +19,7 @@ use x11rb::{
 };
 
 use crate::{
-    config::{AppConfig, SavedPosition},
+    config::{config_file_path, log_dir, AppConfig, SavedPosition},
     eve_window::EveWindow,
     logging,
     ui::client_card::ClientCard,
@@ -34,9 +34,14 @@ struct State {
     app: gtk::Application,
     config: RefCell<AppConfig>,
     global_hotkeys: Arc<Mutex<GlobalHotkeyBindings>>,
+    global_hotkey_status: Arc<Mutex<HotkeyRuntimeStatus>>,
     css_provider: gtk::CssProvider,
     scan_source: RefCell<Option<gtk::glib::SourceId>>,
     settings_window: RefCell<Option<gtk::ApplicationWindow>>,
+    diagnostics_window: RefCell<Option<gtk::ApplicationWindow>>,
+    help_window: RefCell<Option<gtk::ApplicationWindow>>,
+    last_scan_status: RefCell<String>,
+    last_focused_client: RefCell<Option<String>>,
     wm: Option<X11WindowManager>,
     status: gtk::Label,
     count: gtk::Label,
@@ -77,6 +82,27 @@ struct GlobalHotkeyBindings {
     toggle_cards: String,
 }
 
+#[derive(Clone, Debug)]
+struct HotkeyRuntimeStatus {
+    message: String,
+    grabbed: usize,
+    failed: usize,
+    grabbed_bindings: Vec<String>,
+    failed_bindings: Vec<String>,
+}
+
+impl Default for HotkeyRuntimeStatus {
+    fn default() -> Self {
+        Self {
+            message: "Starting".to_string(),
+            grabbed: 0,
+            failed: 0,
+            grabbed_bindings: Vec::new(),
+            failed_bindings: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct HotkeySpec {
     keysym: u32,
@@ -87,6 +113,7 @@ impl FleetPeekMainWindow {
     pub fn new(app: &gtk::Application) -> Self {
         let config = AppConfig::load();
         let global_hotkeys = Arc::new(Mutex::new(GlobalHotkeyBindings::from_config(&config)));
+        let global_hotkey_status = Arc::new(Mutex::new(HotkeyRuntimeStatus::default()));
         let css_provider = install_css(&config.active_border_color);
         let wm = match X11WindowManager::connect() {
             Ok(wm) => Some(wm),
@@ -117,12 +144,16 @@ impl FleetPeekMainWindow {
         let cycle_previous = gtk::Button::with_label("Previous");
         let cycle_next = gtk::Button::with_label("Next");
         let refresh = gtk::Button::with_label("Refresh");
+        let diagnostics = gtk::Button::with_label("Diagnostics");
+        let help = gtk::Button::with_label("Help");
         let settings = gtk::Button::with_label("Settings");
 
         toolbar.append(&status);
         toolbar.append(&cycle_previous);
         toolbar.append(&cycle_next);
         toolbar.append(&refresh);
+        toolbar.append(&diagnostics);
+        toolbar.append(&help);
         toolbar.append(&settings);
 
         let count = gtk::Label::new(Some("0 detected"));
@@ -157,9 +188,14 @@ impl FleetPeekMainWindow {
             app: app.clone(),
             config: RefCell::new(config),
             global_hotkeys,
+            global_hotkey_status,
             css_provider,
             scan_source: RefCell::new(None),
             settings_window: RefCell::new(None),
+            diagnostics_window: RefCell::new(None),
+            help_window: RefCell::new(None),
+            last_scan_status: RefCell::new("Not scanned yet".to_string()),
+            last_focused_client: RefCell::new(None),
             wm,
             status,
             count,
@@ -184,6 +220,12 @@ impl FleetPeekMainWindow {
         let settings_state = Rc::clone(&state);
         settings.connect_clicked(move |_| settings_state.show_settings_window());
 
+        let diagnostics_state = Rc::clone(&state);
+        diagnostics.connect_clicked(move |_| diagnostics_state.show_diagnostics_window());
+
+        let help_state = Rc::clone(&state);
+        help.connect_clicked(move |_| help_state.show_help_window());
+
         install_hotkey_controller(&window, Rc::clone(&state));
         state.start_global_hotkeys();
 
@@ -201,10 +243,22 @@ impl FleetPeekMainWindow {
 impl State {
     fn start_global_hotkeys(self: &Rc<Self>) {
         let bindings = Arc::clone(&self.global_hotkeys);
+        let status = Arc::clone(&self.global_hotkey_status);
         let (sender, receiver) = mpsc::channel();
 
         thread::spawn(move || {
-            if let Err(error) = run_global_hotkey_listener(bindings, sender) {
+            let status_for_error = Arc::clone(&status);
+            if let Err(error) = run_global_hotkey_listener(bindings, status, sender) {
+                update_hotkey_status(
+                    &status_for_error,
+                    HotkeyRuntimeStatus {
+                        message: format!("Stopped - {error:#}"),
+                        grabbed: 0,
+                        failed: 0,
+                        grabbed_bindings: Vec::new(),
+                        failed_bindings: Vec::new(),
+                    },
+                );
                 tracing::warn!(?error, "global hotkey listener stopped");
             }
         });
@@ -212,7 +266,7 @@ impl State {
         let state = Rc::clone(self);
         gtk::glib::timeout_add_local(Duration::from_millis(30), move || {
             while let Ok(action) = receiver.try_recv() {
-                state.run_hotkey_action(action);
+                state.run_hotkey_action_from_shortcut(action);
             }
 
             gtk::glib::ControlFlow::Continue
@@ -229,7 +283,7 @@ impl State {
         let window = gtk::ApplicationWindow::builder()
             .application(&self.app)
             .title("FleetPeek Settings")
-            .default_width(420)
+            .default_width(500)
             .default_height(560)
             .resizable(true)
             .build();
@@ -247,10 +301,11 @@ impl State {
 
         let notebook = gtk::Notebook::new();
         notebook.set_vexpand(true);
-        notebook.append_page(&cards_options, Some(&gtk::Label::new(Some("Cards"))));
-        notebook.append_page(&hotkey_options, Some(&gtk::Label::new(Some("Hotkeys"))));
-        notebook.append_page(&logging_options, Some(&gtk::Label::new(Some("Logging"))));
-        notebook.append_page(&advanced_options, Some(&gtk::Label::new(Some("Advanced"))));
+        notebook.add_css_class("settings-tabs");
+        notebook.append_page(&cards_options, Some(&settings_tab_label("Cards")));
+        notebook.append_page(&hotkey_options, Some(&settings_tab_label("Hotkeys")));
+        notebook.append_page(&logging_options, Some(&settings_tab_label("Logging")));
+        notebook.append_page(&advanced_options, Some(&settings_tab_label("Advanced")));
 
         let show_cards = gtk::CheckButton::with_label("Show floating cards");
         show_cards.set_active(config.show_cards);
@@ -286,6 +341,24 @@ impl State {
         cards_options.attach(&card_height_label, 0, 4, 1, 1);
         cards_options.attach(&card_height, 1, 4, 1, 1);
 
+        let card_opacity_label = gtk::Label::new(Some("Card opacity"));
+        card_opacity_label.set_xalign(0.0);
+        let card_opacity = gtk::Scale::with_range(gtk::Orientation::Horizontal, 35.0, 100.0, 5.0);
+        card_opacity.set_value(config.card_opacity * 100.0);
+        card_opacity.set_draw_value(true);
+        card_opacity.set_hexpand(true);
+        cards_options.attach(&card_opacity_label, 0, 5, 1, 1);
+        cards_options.attach(&card_opacity, 1, 5, 1, 1);
+
+        let card_mode_label = gtk::Label::new(Some("Card display"));
+        card_mode_label.set_xalign(0.0);
+        let card_mode = gtk::ComboBoxText::new();
+        card_mode.append(Some("detailed"), "Detailed");
+        card_mode.append(Some("compact"), "Compact");
+        card_mode.set_active_id(Some(&config.card_display_mode));
+        cards_options.attach(&card_mode_label, 0, 6, 1, 1);
+        cards_options.attach(&card_mode, 1, 6, 1, 1);
+
         let scan_interval_label = gtk::Label::new(Some("Scan interval ms"));
         scan_interval_label.set_xalign(0.0);
         let scan_interval = gtk::SpinButton::with_range(500.0, 10000.0, 250.0);
@@ -310,20 +383,33 @@ impl State {
         let hotkey_next_label = gtk::Label::new(Some("Cycle next hotkey"));
         hotkey_next_label.set_xalign(0.0);
         let hotkey_next = hotkey_entry(&config.hotkeys.cycle_next);
+        let clear_hotkey_next = gtk::Button::with_label("Clear");
         hotkey_options.attach(&hotkey_next_label, 0, 0, 1, 1);
         hotkey_options.attach(&hotkey_next, 1, 0, 1, 1);
+        hotkey_options.attach(&clear_hotkey_next, 2, 0, 1, 1);
 
         let hotkey_previous_label = gtk::Label::new(Some("Cycle previous hotkey"));
         hotkey_previous_label.set_xalign(0.0);
         let hotkey_previous = hotkey_entry(&config.hotkeys.cycle_previous);
+        let clear_hotkey_previous = gtk::Button::with_label("Clear");
         hotkey_options.attach(&hotkey_previous_label, 0, 1, 1, 1);
         hotkey_options.attach(&hotkey_previous, 1, 1, 1, 1);
+        hotkey_options.attach(&clear_hotkey_previous, 2, 1, 1, 1);
 
         let hotkey_toggle_cards_label = gtk::Label::new(Some("Toggle cards hotkey"));
         hotkey_toggle_cards_label.set_xalign(0.0);
         let hotkey_toggle_cards = hotkey_entry(&config.hotkeys.toggle_cards);
+        let clear_hotkey_toggle_cards = gtk::Button::with_label("Clear");
         hotkey_options.attach(&hotkey_toggle_cards_label, 0, 2, 1, 1);
         hotkey_options.attach(&hotkey_toggle_cards, 1, 2, 1, 1);
+        hotkey_options.attach(&clear_hotkey_toggle_cards, 2, 2, 1, 1);
+
+        let hotkey_status = gtk::Label::new(None);
+        hotkey_status.set_xalign(0.0);
+        hotkey_status.set_wrap(true);
+        hotkey_status.add_css_class("dim-label");
+        hotkey_status.set_text(&hotkey_settings_status(&config));
+        hotkey_options.attach(&hotkey_status, 0, 3, 3, 1);
 
         let hotkey_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let test_previous = gtk::Button::with_label("Test previous");
@@ -332,7 +418,7 @@ impl State {
         hotkey_actions.append(&test_previous);
         hotkey_actions.append(&test_next);
         hotkey_actions.append(&test_toggle_cards);
-        hotkey_options.attach(&hotkey_actions, 0, 3, 2, 1);
+        hotkey_options.attach(&hotkey_actions, 0, 4, 3, 1);
 
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         actions.set_halign(gtk::Align::End);
@@ -377,6 +463,19 @@ impl State {
             height_state.set_card_height(spin.value_as_int());
         });
 
+        let opacity_state = Rc::clone(self);
+        card_opacity.connect_value_changed(move |scale| {
+            opacity_state.set_card_opacity(scale.value() / 100.0);
+        });
+
+        let mode_state = Rc::clone(self);
+        card_mode.connect_changed(move |combo| {
+            let Some(mode) = combo.active_id() else {
+                return;
+            };
+            mode_state.set_card_display_mode(mode.as_str());
+        });
+
         let scan_state = Rc::clone(self);
         scan_interval.connect_value_changed(move |spin| {
             scan_state.set_scan_interval(spin.value_as_int() as u64);
@@ -396,14 +495,26 @@ impl State {
         });
 
         let hotkey_next_state = Rc::clone(self);
+        let hotkey_next_status = hotkey_status.clone();
         hotkey_next.connect_changed(move |entry| {
             hotkey_next_state.set_hotkey(HotkeyBinding::CycleNext, entry.text().as_str());
+            hotkey_next_status
+                .set_text(&hotkey_settings_status(&hotkey_next_state.config.borrow()));
         });
         install_hotkey_capture(&hotkey_next, Rc::clone(self), HotkeyBinding::CycleNext);
 
+        let clear_next_entry = hotkey_next.clone();
+        clear_hotkey_next.connect_clicked(move |_| {
+            clear_next_entry.set_text("");
+        });
+
         let hotkey_previous_state = Rc::clone(self);
+        let hotkey_previous_status = hotkey_status.clone();
         hotkey_previous.connect_changed(move |entry| {
             hotkey_previous_state.set_hotkey(HotkeyBinding::CyclePrevious, entry.text().as_str());
+            hotkey_previous_status.set_text(&hotkey_settings_status(
+                &hotkey_previous_state.config.borrow(),
+            ));
         });
         install_hotkey_capture(
             &hotkey_previous,
@@ -411,15 +522,29 @@ impl State {
             HotkeyBinding::CyclePrevious,
         );
 
+        let clear_previous_entry = hotkey_previous.clone();
+        clear_hotkey_previous.connect_clicked(move |_| {
+            clear_previous_entry.set_text("");
+        });
+
         let hotkey_toggle_state = Rc::clone(self);
+        let hotkey_toggle_status = hotkey_status.clone();
         hotkey_toggle_cards.connect_changed(move |entry| {
             hotkey_toggle_state.set_hotkey(HotkeyBinding::ToggleCards, entry.text().as_str());
+            hotkey_toggle_status.set_text(&hotkey_settings_status(
+                &hotkey_toggle_state.config.borrow(),
+            ));
         });
         install_hotkey_capture(
             &hotkey_toggle_cards,
             Rc::clone(self),
             HotkeyBinding::ToggleCards,
         );
+
+        let clear_toggle_entry = hotkey_toggle_cards.clone();
+        clear_hotkey_toggle_cards.connect_clicked(move |_| {
+            clear_toggle_entry.set_text("");
+        });
 
         let test_previous_state = Rc::clone(self);
         test_previous.connect_clicked(move |_| {
@@ -464,10 +589,314 @@ impl State {
         window.present();
     }
 
+    fn show_diagnostics_window(self: &Rc<Self>) {
+        if let Some(window) = self.diagnostics_window.borrow().as_ref() {
+            window.present();
+            return;
+        }
+
+        let window = gtk::ApplicationWindow::builder()
+            .application(&self.app)
+            .title("FleetPeek Diagnostics")
+            .default_width(620)
+            .default_height(520)
+            .resizable(true)
+            .build();
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        root.set_margin_top(16);
+        root.set_margin_bottom(16);
+        root.set_margin_start(16);
+        root.set_margin_end(16);
+
+        let text = gtk::TextView::new();
+        text.set_editable(false);
+        text.set_cursor_visible(false);
+        text.set_monospace(true);
+        text.buffer().set_text(&self.diagnostics_text());
+
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .vexpand(true)
+            .hexpand(true)
+            .child(&text)
+            .build();
+
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.set_halign(gtk::Align::End);
+        let copy = gtk::Button::with_label("Copy diagnostics");
+        let refresh = gtk::Button::with_label("Refresh");
+        let close = gtk::Button::with_label("Close");
+        actions.append(&copy);
+        actions.append(&refresh);
+        actions.append(&close);
+
+        root.append(&scroller);
+        root.append(&actions);
+        window.set_child(Some(&root));
+
+        let refresh_state = Rc::clone(self);
+        let refresh_text = text.clone();
+        refresh.connect_clicked(move |_| {
+            refresh_text
+                .buffer()
+                .set_text(&refresh_state.diagnostics_text());
+        });
+
+        let copy_state = Rc::clone(self);
+        copy.connect_clicked(move |_| {
+            let Some(display) = gtk::gdk::Display::default() else {
+                return;
+            };
+            display.clipboard().set_text(&copy_state.diagnostics_text());
+        });
+
+        let close_window = window.clone();
+        close.connect_clicked(move |_| close_window.close());
+
+        let cleanup_state = Rc::clone(self);
+        window.connect_close_request(move |_| {
+            cleanup_state.diagnostics_window.borrow_mut().take();
+            gtk::glib::Propagation::Proceed
+        });
+
+        let cleanup_state = Rc::clone(self);
+        window.connect_destroy(move |_| {
+            cleanup_state.diagnostics_window.borrow_mut().take();
+        });
+
+        *self.diagnostics_window.borrow_mut() = Some(window.clone());
+        window.present();
+    }
+
+    fn show_help_window(self: &Rc<Self>) {
+        if let Some(window) = self.help_window.borrow().as_ref() {
+            window.present();
+            return;
+        }
+
+        let window = gtk::ApplicationWindow::builder()
+            .application(&self.app)
+            .title("FleetPeek Help")
+            .default_width(560)
+            .default_height(440)
+            .resizable(true)
+            .build();
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        root.set_margin_top(16);
+        root.set_margin_bottom(16);
+        root.set_margin_start(16);
+        root.set_margin_end(16);
+
+        let text = gtk::TextView::new();
+        text.set_editable(false);
+        text.set_cursor_visible(false);
+        text.set_wrap_mode(gtk::WrapMode::Word);
+        text.buffer().set_text(help_text());
+
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .vexpand(true)
+            .hexpand(true)
+            .child(&text)
+            .build();
+
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.set_halign(gtk::Align::End);
+        let close = gtk::Button::with_label("Close");
+        actions.append(&close);
+
+        root.append(&scroller);
+        root.append(&actions);
+        window.set_child(Some(&root));
+
+        let close_window = window.clone();
+        close.connect_clicked(move |_| close_window.close());
+
+        let cleanup_state = Rc::clone(self);
+        window.connect_close_request(move |_| {
+            cleanup_state.help_window.borrow_mut().take();
+            gtk::glib::Propagation::Proceed
+        });
+
+        let cleanup_state = Rc::clone(self);
+        window.connect_destroy(move |_| {
+            cleanup_state.help_window.borrow_mut().take();
+        });
+
+        *self.help_window.borrow_mut() = Some(window.clone());
+        window.present();
+    }
+
+    fn diagnostics_text(&self) -> String {
+        let config = self.config.borrow().clone();
+        let hotkey_status = self
+            .global_hotkey_status
+            .lock()
+            .map(|status| status.clone())
+            .unwrap_or_else(|_| HotkeyRuntimeStatus {
+                message: "Status unavailable".to_string(),
+                grabbed: 0,
+                failed: 0,
+                grabbed_bindings: Vec::new(),
+                failed_bindings: Vec::new(),
+            });
+
+        let mut output = String::new();
+        output.push_str("FleetPeek Diagnostics\n");
+        output.push_str("=====================\n\n");
+        output.push_str(&format!("Last scan: {}\n", self.last_scan_status.borrow()));
+        output.push_str(&format!("X11 available: {}\n", self.wm.is_some()));
+        output.push_str(&format!("Config path: {}\n", config_file_path().display()));
+        output.push_str(&format!("Log path: {}\n\n", log_dir().display()));
+
+        output.push_str("Hotkeys\n");
+        output.push_str("-------\n");
+        output.push_str(&format!("Status: {}\n", hotkey_status.message));
+        output.push_str(&format!(
+            "Grabbed key variants: {}\n",
+            hotkey_status.grabbed
+        ));
+        output.push_str(&format!("Failed grabs: {}\n", hotkey_status.failed));
+        output.push_str(&format!(
+            "Conflicts: {}\n",
+            hotkey_conflict_summary(&config).unwrap_or_else(|| "None".to_string())
+        ));
+        output.push_str(&format!(
+            "Cycle next: {}\n",
+            display_config_value(&config.hotkeys.cycle_next)
+        ));
+        output.push_str(&format!(
+            "Cycle previous: {}\n",
+            display_config_value(&config.hotkeys.cycle_previous)
+        ));
+        output.push_str(&format!(
+            "Toggle cards: {}\n\n",
+            display_config_value(&config.hotkeys.toggle_cards)
+        ));
+        if !hotkey_status.grabbed_bindings.is_empty() {
+            output.push_str("Grabbed bindings:\n");
+            for binding in &hotkey_status.grabbed_bindings {
+                output.push_str(&format!("  - {binding}\n"));
+            }
+        }
+        if !hotkey_status.failed_bindings.is_empty() {
+            output.push_str("Failed bindings:\n");
+            for binding in &hotkey_status.failed_bindings {
+                output.push_str(&format!("  - {binding}\n"));
+            }
+        }
+        output.push('\n');
+
+        output.push_str("Settings\n");
+        output.push_str("--------\n");
+        output.push_str(&format!("Show cards: {}\n", config.show_cards));
+        output.push_str(&format!("Cards always on top: {}\n", config.always_on_top));
+        output.push_str(&format!(
+            "Card opacity: {:.0}%\n",
+            config.card_opacity * 100.0
+        ));
+        output.push_str(&format!(
+            "Card display mode: {}\n",
+            config.card_display_mode
+        ));
+        output.push_str(&format!(
+            "Minimize inactive clients: {}\n",
+            config.minimize_inactive_clients
+        ));
+        output.push_str(&format!("Scan interval ms: {}\n", config.scan_interval_ms));
+        output.push_str(&format!("Logging enabled: {}\n", config.logging_enabled));
+        output.push_str(&format!(
+            "Log retention days: {}\n\n",
+            config.log_retention_days
+        ));
+
+        output.push_str("Saved Client Order\n");
+        output.push_str("------------------\n");
+        if config.client_order.is_empty() {
+            output.push_str("No saved order yet.\n");
+        } else {
+            for (index, key) in config.client_order.iter().enumerate() {
+                output.push_str(&format!("{}. {}\n", index + 1, key));
+            }
+        }
+        output.push('\n');
+
+        output.push_str("Detected Clients\n");
+        output.push_str("----------------\n");
+        match &self.wm {
+            Some(wm) => match wm.scan_eve_windows() {
+                Ok(mut windows) => {
+                    self.sort_windows_by_client_order(&mut windows);
+                    if windows.is_empty() {
+                        output.push_str("No EVE clients detected.\n");
+                    } else {
+                        for window in windows {
+                            output.push_str(&format!(
+                                "{}{} | XID {} | PID {} | {}\n",
+                                if window.is_active { "* " } else { "  " },
+                                window.character_name,
+                                window.xid,
+                                window
+                                    .pid
+                                    .map(|pid| pid.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string()),
+                                if window.is_minimized {
+                                    "Minimized"
+                                } else {
+                                    "Visible"
+                                }
+                            ));
+                        }
+                    }
+                }
+                Err(error) => {
+                    output.push_str(&format!("Scan failed: {error:#}\n"));
+                }
+            },
+            None => output.push_str("X11 display is unavailable.\n"),
+        }
+
+        output.push('\n');
+        output.push_str("Ignored EVE-ish Windows\n");
+        output.push_str("-----------------------\n");
+        match &self.wm {
+            Some(wm) => match wm.scan_ignored_eve_windows() {
+                Ok(windows) => {
+                    if windows.is_empty() {
+                        output.push_str("No ignored EVE-ish windows found.\n");
+                    } else {
+                        for window in windows {
+                            output.push_str(&format!(
+                                "XID {} | PID {} | {} | {}\n",
+                                window.xid,
+                                window
+                                    .pid
+                                    .map(|pid| pid.to_string())
+                                    .unwrap_or_else(|| "unknown".to_string()),
+                                window.reason,
+                                window.title
+                            ));
+                        }
+                    }
+                }
+                Err(error) => output.push_str(&format!("Ignored-window scan failed: {error:#}\n")),
+            },
+            None => output.push_str("X11 display is unavailable.\n"),
+        }
+
+        output
+    }
+
     fn refresh(self: &Rc<Self>) {
         let Some(wm) = &self.wm else {
             self.status.set_text("X11 display is unavailable");
             self.count.set_text("0 detected");
+            self.last_scan_status
+                .replace("X11 display is unavailable".to_string());
             return;
         };
 
@@ -479,6 +908,8 @@ impl State {
                 self.sort_windows_by_client_order(&mut windows);
                 self.status.set_text("Last scan complete");
                 self.count.set_text(&format_client_count(windows.len()));
+                self.last_scan_status
+                    .replace(format!("Complete - {} clients detected", windows.len()));
                 self.empty.set_visible(windows.is_empty());
                 self.rebuild_list(&windows);
                 self.sync_cards(&windows);
@@ -487,6 +918,7 @@ impl State {
             Err(error) => {
                 tracing::warn!(?error, "scan failed");
                 self.status.set_text("Scan failed; see logs");
+                self.last_scan_status.replace(format!("Failed - {error:#}"));
             }
         }
     }
@@ -682,6 +1114,40 @@ impl State {
         }
     }
 
+    fn run_hotkey_action_from_shortcut(self: &Rc<Self>, action: HotkeyAction) {
+        if self.shortcut_context_active() {
+            self.run_hotkey_action(action);
+        } else {
+            tracing::debug!(?action, "ignored hotkey outside FleetPeek/EVE context");
+        }
+    }
+
+    fn shortcut_context_active(&self) -> bool {
+        let Some(wm) = &self.wm else {
+            return false;
+        };
+
+        if wm
+            .scan_eve_windows()
+            .map(|windows| windows.iter().any(|window| window.is_active))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+
+        let Ok(Some(active_xid)) = wm.get_active_window() else {
+            return false;
+        };
+
+        self.cards.borrow().values().any(|card| {
+            wm.find_window_by_title(card.title())
+                .ok()
+                .flatten()
+                .map(|card_xid| card_xid == active_xid)
+                .unwrap_or(false)
+        })
+    }
+
     fn action_for_key(
         &self,
         key: gtk::gdk::Key,
@@ -714,7 +1180,10 @@ impl State {
             return;
         }
 
-        let active_index = windows.iter().position(|window| window.is_active);
+        let active_index = windows
+            .iter()
+            .position(|window| window.is_active)
+            .or_else(|| self.last_focused_client_index(&windows));
         let target_index = match (direction, active_index) {
             (CycleDirection::Next, Some(index)) => (index + 1) % windows.len(),
             (CycleDirection::Previous, Some(0)) => windows.len() - 1,
@@ -724,6 +1193,14 @@ impl State {
         };
 
         self.focus_window(windows[target_index].xid);
+    }
+
+    fn last_focused_client_index(&self, windows: &[EveWindow]) -> Option<usize> {
+        let last_key = self.last_focused_client.borrow();
+        let last_key = last_key.as_deref()?;
+        windows
+            .iter()
+            .position(|window| window.layout_key() == last_key)
     }
 
     fn ordered_eve_windows(&self) -> anyhow::Result<Vec<EveWindow>> {
@@ -769,7 +1246,7 @@ impl State {
                 on_focus,
             );
             let config = self.config.borrow();
-            card.set_card_size(config.card_width, config.card_height);
+            card.apply_settings(&config);
             drop(config);
             card.present();
             self.restore_card_window(&card, eve_window);
@@ -779,6 +1256,12 @@ impl State {
 
     fn focus_window(&self, xid: u32) {
         if let Some(wm) = &self.wm {
+            if let Ok(windows) = wm.scan_eve_windows() {
+                if let Some(window) = windows.iter().find(|window| window.xid == xid) {
+                    self.last_focused_client.replace(Some(window.layout_key()));
+                }
+            }
+
             if let Err(error) = wm.focus_window(xid) {
                 tracing::warn!(?error, xid, "failed to focus EVE window");
             }
@@ -992,6 +1475,34 @@ impl State {
         self.apply_card_size();
     }
 
+    fn set_card_opacity(&self, opacity: f64) {
+        {
+            let mut config = self.config.borrow_mut();
+            config.card_opacity = opacity.clamp(0.35, 1.0);
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save card opacity");
+            }
+        }
+        self.apply_card_settings();
+    }
+
+    fn set_card_display_mode(&self, mode: &str) {
+        let mode = if mode == "compact" {
+            "compact"
+        } else {
+            "detailed"
+        };
+
+        {
+            let mut config = self.config.borrow_mut();
+            config.card_display_mode = mode.to_string();
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save card display mode");
+            }
+        }
+        self.apply_card_settings();
+    }
+
     fn set_scan_interval(self: &Rc<Self>, scan_interval_ms: u64) {
         let scan_interval_ms = scan_interval_ms.max(500);
         {
@@ -1073,6 +1584,13 @@ impl State {
         }
     }
 
+    fn apply_card_settings(&self) {
+        let config = self.config.borrow();
+        for card in self.cards.borrow().values() {
+            card.apply_settings(&config);
+        }
+    }
+
     fn restart_scan_timer(self: &Rc<Self>) {
         if let Some(source) = self.scan_source.borrow_mut().take() {
             source.remove();
@@ -1138,6 +1656,106 @@ fn format_secondary(eve_window: &EveWindow) -> String {
     format!("{} - {} - XID {}", eve_window.raw_title, pid, minimized)
 }
 
+fn display_config_value(value: &str) -> &str {
+    if value.trim().is_empty() {
+        "Not set"
+    } else {
+        value
+    }
+}
+
+fn help_text() -> &'static str {
+    "FleetPeek Help
+
+Hotkeys
+
+Configure hotkeys in Settings > Hotkeys. Click an entry, press the key combination you want, and FleetPeek will save it immediately.
+
+Supported examples:
+
+  .              single printable key
+  Ctrl+.         Control plus period
+  Alt+F1         Alt plus a function key
+  Shift+F2       Shift plus a function key
+  Super+Space    Super/Windows key plus Space
+  Ctrl+Alt+N     multiple modifiers plus a key
+
+Supported modifiers:
+
+  Ctrl / Control
+  Alt
+  Shift
+  Super / Meta / Win / Windows
+
+Clearing hotkeys:
+
+  Use the Clear button beside an individual hotkey, or focus the hotkey field and press Backspace, Delete, or Escape.
+
+Runtime behavior:
+
+  Global hotkeys only run when an EVE client or FleetPeek card is active. This keeps FleetPeek from cycling clients while you are typing or working in another application.
+
+  FleetPeek replays grabbed keys back to the desktop, so a hotkey such as . can still type a period in other applications.
+
+Diagnostics:
+
+  Use Diagnostics to see detected clients, ignored EVE-ish windows, config/log paths, hotkey grab status, and duplicate hotkey warnings. Copy diagnostics when reporting bugs."
+}
+
+fn hotkey_settings_status(config: &AppConfig) -> String {
+    let mut messages = Vec::new();
+
+    for (name, value) in hotkey_binding_values(config) {
+        if value.trim().is_empty() {
+            continue;
+        }
+        if parse_hotkey_spec(value).is_none() {
+            messages.push(format!("{name} is not a recognized hotkey."));
+        }
+    }
+
+    if let Some(conflicts) = hotkey_conflict_summary(config) {
+        messages.push(format!("Duplicate hotkeys: {conflicts}."));
+    }
+
+    if messages.is_empty() {
+        "Hotkeys look valid. Global grab status is available in Diagnostics.".to_string()
+    } else {
+        messages.join(" ")
+    }
+}
+
+fn hotkey_conflict_summary(config: &AppConfig) -> Option<String> {
+    let mut seen: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+    for (name, value) in hotkey_binding_values(config) {
+        let Some(spec) = parse_hotkey_spec(value) else {
+            continue;
+        };
+        let key = format!("{}:{}", spec.keysym, u16::from(spec.modifiers));
+        seen.entry(key).or_default().push(name);
+    }
+
+    let conflicts = seen
+        .values()
+        .filter(|names| names.len() > 1)
+        .map(|names| names.join(" / "))
+        .collect::<Vec<_>>();
+
+    if conflicts.is_empty() {
+        None
+    } else {
+        Some(conflicts.join(", "))
+    }
+}
+
+fn hotkey_binding_values(config: &AppConfig) -> [(&'static str, &str); 3] {
+    [
+        ("Cycle next", config.hotkeys.cycle_next.as_str()),
+        ("Cycle previous", config.hotkeys.cycle_previous.as_str()),
+        ("Toggle cards", config.hotkeys.toggle_cards.as_str()),
+    ]
+}
+
 fn settings_grid() -> gtk::Grid {
     let grid = gtk::Grid::new();
     grid.set_column_spacing(12);
@@ -1147,6 +1765,12 @@ fn settings_grid() -> gtk::Grid {
     grid.set_margin_start(12);
     grid.set_margin_end(12);
     grid
+}
+
+fn settings_tab_label(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("settings-tab-label");
+    label
 }
 
 fn hotkey_entry(value: &str) -> gtk::Entry {
@@ -1185,7 +1809,7 @@ fn install_hotkey_controller(window: &gtk::ApplicationWindow, state: Rc<State>) 
             return gtk::glib::Propagation::Proceed;
         };
 
-        state.run_hotkey_action(action);
+        state.run_hotkey_action_from_shortcut(action);
         gtk::glib::Propagation::Stop
     });
     window.add_controller(controller);
@@ -1217,6 +1841,7 @@ impl GlobalHotkeyBindings {
 
 fn run_global_hotkey_listener(
     bindings: Arc<Mutex<GlobalHotkeyBindings>>,
+    status: Arc<Mutex<HotkeyRuntimeStatus>>,
     sender: mpsc::Sender<HotkeyAction>,
 ) -> anyhow::Result<()> {
     let (conn, screen_num) = RustConnection::connect(None)?;
@@ -1230,7 +1855,23 @@ fn run_global_hotkey_listener(
             .map_err(|_| anyhow::anyhow!("global hotkey bindings lock poisoned"))?
             .clone();
         if current_bindings != active_bindings {
-            grabbed = rebuild_global_hotkey_grabs(&conn, root, &current_bindings, &grabbed)?;
+            let grab_status =
+                rebuild_global_hotkey_grabs(&conn, root, &current_bindings, &grabbed)?;
+            grabbed = grab_status.grabbed;
+            update_hotkey_status(
+                &status,
+                HotkeyRuntimeStatus {
+                    message: if grab_status.failed == 0 {
+                        "Active".to_string()
+                    } else {
+                        "Active with grab conflicts".to_string()
+                    },
+                    grabbed: grabbed.len(),
+                    failed: grab_status.failed,
+                    grabbed_bindings: grab_status.grabbed_bindings,
+                    failed_bindings: grab_status.failed_bindings,
+                },
+            );
             active_bindings = current_bindings;
         }
 
@@ -1262,24 +1903,40 @@ fn run_global_hotkey_listener(
     }
 }
 
+struct HotkeyGrabStatus {
+    grabbed: Vec<(Keycode, ModMask)>,
+    failed: usize,
+    grabbed_bindings: Vec<String>,
+    failed_bindings: Vec<String>,
+}
+
 fn rebuild_global_hotkey_grabs(
     conn: &RustConnection,
     root: u32,
     bindings: &GlobalHotkeyBindings,
     grabbed: &[(Keycode, ModMask)],
-) -> anyhow::Result<Vec<(Keycode, ModMask)>> {
+) -> anyhow::Result<HotkeyGrabStatus> {
     for (keycode, modifiers) in grabbed {
         let _ = conn.ungrab_key(*keycode, root, *modifiers);
     }
 
     let specs = [
-        parse_hotkey_spec(&bindings.cycle_next),
-        parse_hotkey_spec(&bindings.cycle_previous),
-        parse_hotkey_spec(&bindings.toggle_cards),
+        ("Cycle next", bindings.cycle_next.as_str()),
+        ("Cycle previous", bindings.cycle_previous.as_str()),
+        ("Toggle cards", bindings.toggle_cards.as_str()),
     ];
 
     let mut grabbed = Vec::new();
-    for spec in specs.into_iter().flatten() {
+    let mut failed = 0;
+    let mut grabbed_bindings = BTreeSet::new();
+    let mut failed_bindings = BTreeSet::new();
+    for (name, binding) in specs {
+        let Some(spec) = parse_hotkey_spec(binding) else {
+            continue;
+        };
+
+        let mut binding_grabbed = false;
+        let mut binding_failed = false;
         for keycode in keycodes_for_keysym(conn, spec.keysym)? {
             for modifiers in grab_modifier_variants(spec.modifiers) {
                 if grabbed.contains(&(keycode, modifiers)) {
@@ -1300,16 +1957,36 @@ fn rebuild_global_hotkey_grabs(
                         keysym = spec.keysym,
                         "failed to grab global hotkey"
                     );
+                    failed += 1;
+                    binding_failed = true;
                     continue;
                 }
 
                 grabbed.push((keycode, modifiers));
+                binding_grabbed = true;
             }
+        }
+        if binding_grabbed {
+            grabbed_bindings.insert(format!("{name}: {binding}"));
+        }
+        if binding_failed {
+            failed_bindings.insert(format!("{name}: {binding}"));
         }
     }
 
     conn.flush()?;
-    Ok(grabbed)
+    Ok(HotkeyGrabStatus {
+        grabbed,
+        failed,
+        grabbed_bindings: grabbed_bindings.into_iter().collect(),
+        failed_bindings: failed_bindings.into_iter().collect(),
+    })
+}
+
+fn update_hotkey_status(status: &Arc<Mutex<HotkeyRuntimeStatus>>, next: HotkeyRuntimeStatus) {
+    if let Ok(mut status) = status.lock() {
+        *status = next;
+    }
 }
 
 fn keycodes_for_keysym(conn: &RustConnection, keysym: u32) -> anyhow::Result<Vec<Keycode>> {
@@ -1643,6 +2320,38 @@ fn reload_css(provider: &gtk::CssProvider, active_border_color: &str) {
         }
         row.active-row {
             border-left: 3px solid @accent_color;
+        }
+        notebook.settings-tabs {
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            border-radius: 8px;
+            background: rgba(255, 255, 255, 0.035);
+        }
+        notebook.settings-tabs > header {
+            background: rgba(255, 255, 255, 0.06);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+            padding: 6px 6px 0 6px;
+        }
+        notebook.settings-tabs > header tab {
+            margin: 0 4px;
+            padding: 10px 16px;
+            border: 1px solid transparent;
+            border-bottom: 3px solid transparent;
+            border-radius: 8px 8px 0 0;
+            background: rgba(255, 255, 255, 0.06);
+        }
+        notebook.settings-tabs > header tab:hover {
+            background: rgba(255, 255, 255, 0.1);
+        }
+        notebook.settings-tabs > header tab:checked {
+            background: rgba(255, 255, 255, 0.14);
+            border-color: rgba(255, 255, 255, 0.2);
+            border-bottom-color: @accent_color;
+        }
+        notebook.settings-tabs > header tab:checked .settings-tab-label {
+            color: @accent_color;
+        }
+        .settings-tab-label {
+            font-weight: 700;
         }
         "
     .replace("ACTIVE_BORDER_COLOR", active_border_color);

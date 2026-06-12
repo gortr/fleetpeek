@@ -95,6 +95,7 @@ impl ClientCard {
             xid,
         };
         card.update(&eve_window);
+        card.apply_settings(config);
         card
     }
 
@@ -127,6 +128,26 @@ impl ClientCard {
     pub fn set_card_size(&self, width: i32, height: i32) {
         self.window.set_default_size(width, height);
         self.window.set_size_request(width, height);
+    }
+
+    pub fn apply_settings(&self, config: &AppConfig) {
+        self.set_card_size(config.card_width, config.card_height);
+        self.window
+            .set_opacity(config.card_opacity.clamp(0.35, 1.0));
+
+        if config.card_display_mode == "compact" {
+            self.root.add_css_class("compact");
+            self.status.set_visible(false);
+            self.root.set_spacing(0);
+            self.root.set_margin_top(8);
+            self.root.set_margin_bottom(8);
+        } else {
+            self.root.remove_css_class("compact");
+            self.status.set_visible(true);
+            self.root.set_spacing(4);
+            self.root.set_margin_top(10);
+            self.root.set_margin_bottom(10);
+        }
     }
 
     pub fn title(&self) -> &str {

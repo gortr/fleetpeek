@@ -15,6 +15,8 @@ pub struct AppConfig {
     pub show_character_names: bool,
     pub card_width: i32,
     pub card_height: i32,
+    pub card_opacity: f64,
+    pub card_display_mode: String,
     pub active_border_color: String,
     pub scan_interval_ms: u64,
     pub logging_enabled: bool,
@@ -60,6 +62,8 @@ impl Default for AppConfig {
             show_character_names: true,
             card_width: 260,
             card_height: 80,
+            card_opacity: 1.0,
+            card_display_mode: "detailed".to_string(),
             active_border_color: "#39ff14".to_string(),
             scan_interval_ms: 2000,
             logging_enabled: false,
@@ -112,6 +116,10 @@ impl AppConfig {
         if self.card_height < 56 {
             self.card_height = 56;
         }
+        self.card_opacity = self.card_opacity.clamp(0.35, 1.0);
+        if !matches!(self.card_display_mode.as_str(), "compact" | "detailed") {
+            self.card_display_mode = "detailed".to_string();
+        }
         if self.scan_interval_ms < 500 {
             self.scan_interval_ms = 500;
         }
@@ -137,6 +145,10 @@ pub fn log_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("fleetpeek")
         .join("logs")
+}
+
+pub fn config_file_path() -> PathBuf {
+    config_path()
 }
 
 fn config_path() -> PathBuf {
