@@ -4,7 +4,7 @@ FleetPeek is a lightweight Linux desktop app for EVE Online multiboxing. It is i
 
 FleetPeek detects running EVE Online client windows, shows each character in a GTK4 main window, creates movable floating client cards, and lets you focus or cycle clients in a saved order. It does not broadcast input, mirror input, automate gameplay, or send commands to multiple clients at once.
 
-FleetPeek does not implement live previews yet. Capture is intentionally deferred so the current version stays responsive and avoids adding load to game clients.
+FleetPeek includes experimental, opt-in X11 live previews. They are disabled by default so the current low-overhead card-only mode remains available for larger fleets and performance-sensitive systems.
 
 ## Current Features
 
@@ -14,6 +14,7 @@ FleetPeek does not implement live previews yet. Capture is intentionally deferre
 - Lets users reorder clients for future hotkey cycling.
 - Focuses and raises a selected EVE client.
 - Shows floating, borderless, draggable client cards.
+- Optionally shows experimental live X11 client previews inside cards.
 - Saves card positions between runs.
 - Supports active-client border color, card size, opacity, compact/detailed mode, and always-on-top controls.
 - Supports global hotkeys for cycle next, cycle previous, and toggle cards.
@@ -128,6 +129,15 @@ Default config:
   "logging_enabled": false,
   "log_retention_days": 7,
   "minimize_inactive_clients": false,
+  "preview": {
+    "enabled": false,
+    "inactive_fps": 2,
+    "hover_fps": 5,
+    "active_fps_when_hide_active": 0,
+    "pause_minimized_clients": true,
+    "pause_active_client": true,
+    "stagger_updates": true
+  },
   "hotkeys": {
     "cycle_next": "",
     "cycle_previous": "",
@@ -146,6 +156,8 @@ Use the `Settings` button in the main window to configure:
 - Whether cards stay on top.
 - Active client border color.
 - Card width, height, opacity, and compact/detailed display mode.
+- Whether live previews are preferred when a capture backend is available.
+- Preview FPS, minimized/active-client pausing, and staggered updates.
 - Cycle next, cycle previous, and toggle cards hotkeys.
 - Logging enabled/disabled.
 - Log retention.
@@ -315,4 +327,6 @@ AppImage will likely be the simpler first portable package. Flatpak may need add
 
 ## Preview Roadmap
 
-The `preview` module currently contains scheduler data and TODOs. Future live preview support should use an efficient X11 capture path, stagger updates across clients, pause minimized clients, and avoid tight polling loops.
+Live previews are opt-in and disabled by default, preserving FleetPeek's low-overhead card-only mode. The current experimental backend performs X11 capture on a worker thread, scales frames before they reach GTK, pauses minimized or active clients when configured, and applies fleet-size global FPS budgets.
+
+The capability probe reports MIT-SHM, Composite, and DAMAGE support. Moving the experimental core capture path to that preferred lower-copy path is the next preview performance milestone.

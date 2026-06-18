@@ -22,6 +22,7 @@ pub struct AppConfig {
     pub logging_enabled: bool,
     pub log_retention_days: u64,
     pub minimize_inactive_clients: bool,
+    pub preview: PreviewConfig,
     pub hotkeys: HotkeyConfig,
     pub client_order: Vec<String>,
     pub layout_positions: BTreeMap<String, SavedPosition>,
@@ -34,6 +35,32 @@ pub struct AppConfig {
 pub struct SavedPosition {
     pub x: i32,
     pub y: i32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PreviewConfig {
+    pub enabled: bool,
+    pub inactive_fps: u8,
+    pub hover_fps: u8,
+    pub active_fps_when_hide_active: u8,
+    pub pause_minimized_clients: bool,
+    pub pause_active_client: bool,
+    pub stagger_updates: bool,
+}
+
+impl Default for PreviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            inactive_fps: 2,
+            hover_fps: 5,
+            active_fps_when_hide_active: 0,
+            pause_minimized_clients: true,
+            pause_active_client: true,
+            stagger_updates: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -69,6 +96,7 @@ impl Default for AppConfig {
             logging_enabled: false,
             log_retention_days: 7,
             minimize_inactive_clients: false,
+            preview: PreviewConfig::default(),
             hotkeys: HotkeyConfig::default(),
             client_order: Vec::new(),
             layout_positions: BTreeMap::new(),
@@ -129,6 +157,9 @@ impl AppConfig {
         if !matches!(self.log_retention_days, 1 | 7 | 15 | 30) {
             self.log_retention_days = 7;
         }
+        self.preview.inactive_fps = self.preview.inactive_fps.clamp(1, 10);
+        self.preview.hover_fps = self.preview.hover_fps.clamp(1, 15);
+        self.preview.active_fps_when_hide_active = self.preview.active_fps_when_hide_active.min(10);
         self.hotkeys.cycle_next = self.hotkeys.cycle_next.trim().to_string();
         self.hotkeys.cycle_previous = self.hotkeys.cycle_previous.trim().to_string();
         self.hotkeys.toggle_cards = self.hotkeys.toggle_cards.trim().to_string();
@@ -156,4 +187,35 @@ fn config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("fleetpeek")
         .join("config.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_default_to_disabled_low_rate_policy() {
+        let config = AppConfig::default();
+
+        assert!(!config.preview.enabled);
+        assert_eq!(config.preview.inactive_fps, 2);
+        assert_eq!(config.preview.hover_fps, 5);
+        assert!(config.preview.pause_minimized_clients);
+        assert!(config.preview.pause_active_client);
+        assert!(config.preview.stagger_updates);
+    }
+
+    #[test]
+    fn sanitize_clamps_preview_frame_rates() {
+        let mut config = AppConfig::default();
+        config.preview.inactive_fps = 0;
+        config.preview.hover_fps = u8::MAX;
+        config.preview.active_fps_when_hide_active = u8::MAX;
+
+        config.sanitize();
+
+        assert_eq!(config.preview.inactive_fps, 1);
+        assert_eq!(config.preview.hover_fps, 15);
+        assert_eq!(config.preview.active_fps_when_hide_active, 10);
+    }
 }

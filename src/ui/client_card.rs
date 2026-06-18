@@ -7,11 +7,14 @@ use crate::{config::AppConfig, eve_window::EveWindow};
 pub struct ClientCard {
     window: gtk::ApplicationWindow,
     root: gtk::Box,
+    picture: gtk::Picture,
     name: gtk::Label,
     status: gtk::Label,
     title: String,
     layout_key: String,
     xid: Rc<Cell<u32>>,
+    card_xid: Rc<Cell<Option<u32>>>,
+    hovered: Rc<Cell<bool>>,
 }
 
 impl ClientCard {
@@ -24,6 +27,8 @@ impl ClientCard {
         let title = format!("FleetPeek - {}", eve_window.character_name);
         let layout_key = eve_window.layout_key();
         let xid = Rc::new(Cell::new(eve_window.xid));
+        let card_xid = Rc::new(Cell::new(None));
+        let hovered = Rc::new(Cell::new(false));
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .title(&title)
@@ -40,6 +45,11 @@ impl ClientCard {
         root.set_margin_end(12);
         root.add_css_class("client-card");
 
+        let picture = gtk::Picture::new();
+        picture.set_can_shrink(true);
+        picture.set_keep_aspect_ratio(true);
+        picture.set_visible(false);
+
         let name = gtk::Label::new(Some(&eve_window.character_name));
         name.set_xalign(0.0);
         name.add_css_class("heading");
@@ -48,6 +58,7 @@ impl ClientCard {
         status.set_xalign(0.0);
         status.add_css_class("dim-label");
 
+        root.append(&picture);
         root.append(&name);
         root.append(&status);
 
@@ -83,16 +94,26 @@ impl ClientCard {
         });
         root.add_controller(click);
 
+        let motion = gtk::EventControllerMotion::new();
+        let hover_state = Rc::clone(&hovered);
+        motion.connect_enter(move |_, _, _| hover_state.set(true));
+        let hover_state = Rc::clone(&hovered);
+        motion.connect_leave(move |_| hover_state.set(false));
+        root.add_controller(motion);
+
         window.set_child(Some(&root));
 
         let card = Self {
             window,
             root,
+            picture,
             name,
             status,
             title,
             layout_key,
             xid,
+            card_xid,
+            hovered,
         };
         card.update(&eve_window);
         card.apply_settings(config);
@@ -131,7 +152,16 @@ impl ClientCard {
     }
 
     pub fn apply_settings(&self, config: &AppConfig) {
-        self.set_card_size(config.card_width, config.card_height);
+        let preview_enabled = config.preview.enabled;
+        let height = if preview_enabled {
+            config.card_height.max(180)
+        } else {
+            config.card_height
+        };
+        self.set_card_size(config.card_width, height);
+        self.picture.set_visible(preview_enabled);
+        self.picture
+            .set_size_request((config.card_width - 24).max(1), (height - 72).max(1));
         self.window
             .set_opacity(config.card_opacity.clamp(0.35, 1.0));
 
@@ -160,5 +190,48 @@ impl ClientCard {
 
     pub fn xid(&self) -> u32 {
         self.xid.get()
+    }
+
+    pub fn card_xid(&self) -> Option<u32> {
+        self.card_xid.get()
+    }
+
+    pub fn set_card_xid(&self, xid: u32) {
+        self.card_xid.set(Some(xid));
+    }
+
+    pub fn clear_card_xid(&self) {
+        self.card_xid.set(None);
+    }
+
+    pub fn card_xid_handle(&self) -> Rc<Cell<Option<u32>>> {
+        Rc::clone(&self.card_xid)
+    }
+
+    pub fn is_hovered(&self) -> bool {
+        self.hovered.get()
+    }
+
+    pub fn preview_size(&self) -> (u16, u16) {
+        let width = self.picture.width().max(1).min(i32::from(u16::MAX)) as u16;
+        let height = self.picture.height().max(1).min(i32::from(u16::MAX)) as u16;
+        (width, height)
+    }
+
+    pub fn set_preview_frame(&self, width: u16, height: u16, rgba: Vec<u8>) {
+        let bytes = gtk::glib::Bytes::from_owned(rgba);
+        let texture = gtk::gdk::MemoryTexture::new(
+            i32::from(width),
+            i32::from(height),
+            gtk::gdk::MemoryFormat::R8g8b8a8,
+            &bytes,
+            usize::from(width) * 4,
+        );
+        self.picture.set_paintable(Some(&texture));
+    }
+
+    pub fn clear_preview(&self) {
+        self.picture
+            .set_paintable(Option::<&gtk::gdk::Paintable>::None);
     }
 }

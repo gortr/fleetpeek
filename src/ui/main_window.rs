@@ -1,10 +1,10 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
     sync::{mpsc, Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gtk::glib::translate::IntoGlib;
@@ -19,9 +19,13 @@ use x11rb::{
 };
 
 use crate::{
-    config::{config_file_path, log_dir, AppConfig, SavedPosition},
+    config::{config_file_path, log_dir, AppConfig, PreviewConfig, SavedPosition},
     eve_window::EveWindow,
     logging,
+    preview::capture::{
+        CaptureCapabilities, PreviewCaptureRequest, PreviewFrame, X11PreviewCapture,
+    },
+    preview::scheduler::{PreviewScheduler, PreviewSchedulerConfig},
     ui::client_card::ClientCard,
     window_manager::X11WindowManager,
 };
@@ -37,6 +41,16 @@ struct State {
     global_hotkey_status: Arc<Mutex<HotkeyRuntimeStatus>>,
     css_provider: gtk::CssProvider,
     scan_source: RefCell<Option<gtk::glib::SourceId>>,
+    scan_request_sender: Option<mpsc::Sender<()>>,
+    scan_result_receiver: RefCell<Option<mpsc::Receiver<WindowScanResult>>>,
+    scan_in_flight: Cell<bool>,
+    scan_health: RefCell<ScanHealth>,
+    preview_request_sender: Option<mpsc::SyncSender<PreviewCaptureRequest>>,
+    preview_result_receiver: RefCell<Option<mpsc::Receiver<Result<PreviewFrame, String>>>>,
+    preview_in_flight: Cell<bool>,
+    preview_next_due: RefCell<BTreeMap<String, Instant>>,
+    preview_global_due: Cell<Option<Instant>>,
+    preview_health: RefCell<PreviewHealth>,
     settings_window: RefCell<Option<gtk::ApplicationWindow>>,
     diagnostics_window: RefCell<Option<gtk::ApplicationWindow>>,
     help_window: RefCell<Option<gtk::ApplicationWindow>>,
@@ -47,7 +61,10 @@ struct State {
     count: gtk::Label,
     empty: gtk::Label,
     list: gtk::ListBox,
+    list_rows: RefCell<BTreeMap<String, ClientListRow>>,
+    list_order: RefCell<Vec<String>>,
     cards: RefCell<BTreeMap<String, ClientCard>>,
+    last_windows: RefCell<Vec<EveWindow>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -91,6 +108,55 @@ struct HotkeyRuntimeStatus {
     failed_bindings: Vec<String>,
 }
 
+struct ClientListRow {
+    row: gtk::ListBoxRow,
+    name: gtk::Label,
+    secondary: gtk::Label,
+    active: gtk::Label,
+    move_up: gtk::Button,
+    move_down: gtk::Button,
+    focus: gtk::Button,
+    xid: Rc<Cell<u32>>,
+}
+
+type WindowScanResult = Result<Vec<EveWindow>, String>;
+
+#[derive(Clone, Debug, Default)]
+struct ScanHealth {
+    requested: u64,
+    skipped: u64,
+    completed: u64,
+    failed: u64,
+    last_started: Option<Instant>,
+    last_success: Option<Instant>,
+    last_duration: Option<Duration>,
+    slowest_duration: Option<Duration>,
+    last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PreviewHealth {
+    requested: u64,
+    completed: u64,
+    dropped: u64,
+    failed: u64,
+    total_capture_duration: Duration,
+    slowest_capture: Option<Duration>,
+    last_source_pixels: u64,
+    last_frame_bytes: usize,
+    last_error: Option<String>,
+}
+
+const PREVIEW_CAPTURE_LATENCY_BUDGET: Duration = Duration::from_millis(150);
+
+fn preview_global_fps_budget(client_count: usize) -> u64 {
+    match client_count {
+        0..=5 => 5,
+        6..=10 => 4,
+        _ => 3,
+    }
+}
+
 impl Default for HotkeyRuntimeStatus {
     fn default() -> Self {
         Self {
@@ -121,6 +187,18 @@ impl FleetPeekMainWindow {
                 tracing::error!(?error, "X11 connection failed");
                 None
             }
+        };
+        let (scan_request_sender, scan_result_receiver) = if wm.is_some() {
+            let (sender, receiver) = start_window_scan_worker();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        let (preview_request_sender, preview_result_receiver) = if wm.is_some() {
+            let (sender, receiver) = start_preview_capture_worker();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
         };
 
         let window = gtk::ApplicationWindow::builder()
@@ -191,6 +269,16 @@ impl FleetPeekMainWindow {
             global_hotkey_status,
             css_provider,
             scan_source: RefCell::new(None),
+            scan_request_sender,
+            scan_result_receiver: RefCell::new(scan_result_receiver),
+            scan_in_flight: Cell::new(false),
+            scan_health: RefCell::new(ScanHealth::default()),
+            preview_request_sender,
+            preview_result_receiver: RefCell::new(preview_result_receiver),
+            preview_in_flight: Cell::new(false),
+            preview_next_due: RefCell::new(BTreeMap::new()),
+            preview_global_due: Cell::new(None),
+            preview_health: RefCell::new(PreviewHealth::default()),
             settings_window: RefCell::new(None),
             diagnostics_window: RefCell::new(None),
             help_window: RefCell::new(None),
@@ -201,7 +289,10 @@ impl FleetPeekMainWindow {
             count,
             empty,
             list,
+            list_rows: RefCell::new(BTreeMap::new()),
+            list_order: RefCell::new(Vec::new()),
             cards: RefCell::new(BTreeMap::new()),
+            last_windows: RefCell::new(Vec::new()),
         });
 
         let refresh_state = Rc::clone(&state);
@@ -228,6 +319,7 @@ impl FleetPeekMainWindow {
 
         install_hotkey_controller(&window, Rc::clone(&state));
         state.start_global_hotkeys();
+        state.start_scan_result_poll();
 
         state.refresh();
         state.restart_scan_timer();
@@ -273,6 +365,16 @@ impl State {
         });
     }
 
+    fn start_scan_result_poll(self: &Rc<Self>) {
+        let state = Rc::clone(self);
+        gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
+            state.apply_pending_scan_results();
+            state.apply_pending_preview_frame();
+            state.schedule_preview_capture();
+            gtk::glib::ControlFlow::Continue
+        });
+    }
+
     fn show_settings_window(self: &Rc<Self>) {
         if let Some(window) = self.settings_window.borrow().as_ref() {
             window.present();
@@ -295,6 +397,7 @@ impl State {
         root.set_margin_end(16);
 
         let cards_options = settings_grid();
+        let preview_options = settings_grid();
         let hotkey_options = settings_grid();
         let logging_options = settings_grid();
         let advanced_options = settings_grid();
@@ -303,6 +406,7 @@ impl State {
         notebook.set_vexpand(true);
         notebook.add_css_class("settings-tabs");
         notebook.append_page(&cards_options, Some(&settings_tab_label("Cards")));
+        notebook.append_page(&preview_options, Some(&settings_tab_label("Preview")));
         notebook.append_page(&hotkey_options, Some(&settings_tab_label("Hotkeys")));
         notebook.append_page(&logging_options, Some(&settings_tab_label("Logging")));
         notebook.append_page(&advanced_options, Some(&settings_tab_label("Advanced")));
@@ -318,6 +422,51 @@ impl State {
         let minimize_inactive = gtk::CheckButton::with_label("Minimize inactive clients");
         minimize_inactive.set_active(config.minimize_inactive_clients);
         advanced_options.attach(&minimize_inactive, 0, 0, 2, 1);
+
+        let preview_enabled = gtk::CheckButton::with_label("Enable live previews");
+        preview_enabled.set_active(config.preview.enabled);
+        preview_options.attach(&preview_enabled, 0, 0, 2, 1);
+
+        let preview_status = gtk::Label::new(Some(
+            "Experimental X11 previews. Leave disabled for the lowest overhead.",
+        ));
+        preview_status.set_xalign(0.0);
+        preview_status.set_wrap(true);
+        preview_status.add_css_class("dim-label");
+        preview_options.attach(&preview_status, 0, 1, 2, 1);
+
+        let inactive_fps_label = gtk::Label::new(Some("Inactive client FPS"));
+        inactive_fps_label.set_xalign(0.0);
+        let inactive_fps = gtk::SpinButton::with_range(1.0, 10.0, 1.0);
+        inactive_fps.set_value(f64::from(config.preview.inactive_fps));
+        preview_options.attach(&inactive_fps_label, 0, 2, 1, 1);
+        preview_options.attach(&inactive_fps, 1, 2, 1, 1);
+
+        let hover_fps_label = gtk::Label::new(Some("Hovered client FPS"));
+        hover_fps_label.set_xalign(0.0);
+        let hover_fps = gtk::SpinButton::with_range(1.0, 15.0, 1.0);
+        hover_fps.set_value(f64::from(config.preview.hover_fps));
+        preview_options.attach(&hover_fps_label, 0, 3, 1, 1);
+        preview_options.attach(&hover_fps, 1, 3, 1, 1);
+
+        let active_fps_label = gtk::Label::new(Some("Active client FPS when shown"));
+        active_fps_label.set_xalign(0.0);
+        let active_fps = gtk::SpinButton::with_range(0.0, 10.0, 1.0);
+        active_fps.set_value(f64::from(config.preview.active_fps_when_hide_active));
+        preview_options.attach(&active_fps_label, 0, 4, 1, 1);
+        preview_options.attach(&active_fps, 1, 4, 1, 1);
+
+        let pause_minimized = gtk::CheckButton::with_label("Pause minimized clients");
+        pause_minimized.set_active(config.preview.pause_minimized_clients);
+        preview_options.attach(&pause_minimized, 0, 5, 2, 1);
+
+        let pause_active = gtk::CheckButton::with_label("Pause active client");
+        pause_active.set_active(config.preview.pause_active_client);
+        preview_options.attach(&pause_active, 0, 6, 2, 1);
+
+        let stagger_updates = gtk::CheckButton::with_label("Stagger preview updates");
+        stagger_updates.set_active(config.preview.stagger_updates);
+        preview_options.attach(&stagger_updates, 0, 7, 2, 1);
 
         let active_border_label = gtk::Label::new(Some("Active border"));
         active_border_label.set_xalign(0.0);
@@ -446,6 +595,55 @@ impl State {
         let minimize_state = Rc::clone(self);
         minimize_inactive.connect_toggled(move |button| {
             minimize_state.set_minimize_inactive_clients(button.is_active());
+        });
+
+        let preview_enabled_state = Rc::clone(self);
+        preview_enabled.connect_toggled(move |button| {
+            preview_enabled_state.update_preview_config(|config| {
+                config.enabled = button.is_active();
+            });
+        });
+
+        let inactive_fps_state = Rc::clone(self);
+        inactive_fps.connect_value_changed(move |spin| {
+            inactive_fps_state.update_preview_config(|config| {
+                config.inactive_fps = spin.value_as_int().clamp(1, 10) as u8;
+            });
+        });
+
+        let hover_fps_state = Rc::clone(self);
+        hover_fps.connect_value_changed(move |spin| {
+            hover_fps_state.update_preview_config(|config| {
+                config.hover_fps = spin.value_as_int().clamp(1, 15) as u8;
+            });
+        });
+
+        let active_fps_state = Rc::clone(self);
+        active_fps.connect_value_changed(move |spin| {
+            active_fps_state.update_preview_config(|config| {
+                config.active_fps_when_hide_active = spin.value_as_int().clamp(0, 10) as u8;
+            });
+        });
+
+        let pause_minimized_state = Rc::clone(self);
+        pause_minimized.connect_toggled(move |button| {
+            pause_minimized_state.update_preview_config(|config| {
+                config.pause_minimized_clients = button.is_active();
+            });
+        });
+
+        let pause_active_state = Rc::clone(self);
+        pause_active.connect_toggled(move |button| {
+            pause_active_state.update_preview_config(|config| {
+                config.pause_active_client = button.is_active();
+            });
+        });
+
+        let stagger_updates_state = Rc::clone(self);
+        stagger_updates.connect_toggled(move |button| {
+            stagger_updates_state.update_preview_config(|config| {
+                config.stagger_updates = button.is_active();
+            });
         });
 
         let color_state = Rc::clone(self);
@@ -753,6 +951,11 @@ impl State {
         output.push_str(&format!("Config path: {}\n", config_file_path().display()));
         output.push_str(&format!("Log path: {}\n\n", log_dir().display()));
 
+        output.push_str("Scan Health\n");
+        output.push_str("-----------\n");
+        output.push_str(&self.scan_health.borrow().diagnostics_text());
+        output.push('\n');
+
         output.push_str("Hotkeys\n");
         output.push_str("-------\n");
         output.push_str(&format!("Status: {}\n", hotkey_status.message));
@@ -813,6 +1016,65 @@ impl State {
             "Log retention days: {}\n\n",
             config.log_retention_days
         ));
+
+        let preview_scheduler =
+            PreviewScheduler::new(PreviewSchedulerConfig::from(&config.preview));
+        output.push_str("Preview Policy\n");
+        output.push_str("--------------\n");
+        output.push_str(&format!("Enabled: {}\n", preview_scheduler.is_enabled()));
+        output.push_str(&format!(
+            "Inactive FPS: {} ({} ms)\n",
+            preview_scheduler.config.inactive_fps,
+            preview_scheduler.inactive_interval_ms()
+        ));
+        output.push_str(&format!(
+            "Hover FPS: {} ({} ms)\n",
+            preview_scheduler.config.hover_fps,
+            preview_scheduler.hover_interval_ms()
+        ));
+        output.push_str(&format!(
+            "Active FPS when hidden: {}\n",
+            preview_scheduler.config.active_fps_when_hide_active
+        ));
+        output.push_str(&format!(
+            "Pause minimized: {}\n",
+            preview_scheduler.config.pause_minimized_clients
+        ));
+        output.push_str(&format!(
+            "Pause active client: {}\n",
+            preview_scheduler.config.pause_active_client
+        ));
+        output.push_str(&format!(
+            "Stagger updates: {}\n\n",
+            preview_scheduler.config.stagger_updates
+        ));
+
+        output.push_str("Capture Capabilities\n");
+        output.push_str("--------------------\n");
+        match CaptureCapabilities::probe() {
+            Ok(capabilities) => {
+                output.push_str(&format!("MIT-SHM: {}\n", capabilities.mit_shm));
+                output.push_str(&format!("Composite: {}\n", capabilities.composite));
+                output.push_str(&format!("DAMAGE: {}\n", capabilities.damage));
+                output.push_str(&format!(
+                    "Preferred path available: {}\n\n",
+                    capabilities.preferred_path_available()
+                ));
+            }
+            Err(error) => {
+                output.push_str(&format!("Probe failed: {error:#}\n\n"));
+            }
+        }
+
+        output.push_str("Preview Runtime\n");
+        output.push_str("---------------\n");
+        output.push_str(
+            &self
+                .preview_health
+                .borrow()
+                .diagnostics_text(self.last_windows.borrow().len()),
+        );
+        output.push('\n');
 
         output.push_str("Saved Client Order\n");
         output.push_str("------------------\n");
@@ -892,7 +1154,7 @@ impl State {
     }
 
     fn refresh(self: &Rc<Self>) {
-        let Some(wm) = &self.wm else {
+        if self.wm.is_none() {
             self.status.set_text("X11 display is unavailable");
             self.count.set_text("0 detected");
             self.last_scan_status
@@ -900,38 +1162,275 @@ impl State {
             return;
         };
 
-        self.save_card_positions();
+        if self.request_window_scan() {
+            self.status.set_text("Scanning for EVE clients...");
+            return;
+        }
+
+        self.refresh_sync();
+    }
+
+    fn refresh_sync(self: &Rc<Self>) {
+        let Some(wm) = &self.wm else {
+            return;
+        };
 
         match wm.scan_eve_windows() {
-            Ok(mut windows) => {
-                self.ensure_client_order(&windows);
-                self.sort_windows_by_client_order(&mut windows);
-                self.status.set_text("Last scan complete");
-                self.count.set_text(&format_client_count(windows.len()));
-                self.last_scan_status
-                    .replace(format!("Complete - {} clients detected", windows.len()));
-                self.empty.set_visible(windows.is_empty());
-                self.rebuild_list(&windows);
-                self.sync_cards(&windows);
-                self.apply_card_window_state();
+            Ok(windows) => self.apply_scan_windows(windows),
+            Err(error) => self.apply_scan_error(format!("{error:#}")),
+        }
+    }
+
+    fn request_window_scan(&self) -> bool {
+        if self.scan_in_flight.get() {
+            self.scan_health.borrow_mut().skipped += 1;
+            return true;
+        }
+
+        let Some(sender) = &self.scan_request_sender else {
+            return false;
+        };
+
+        if sender.send(()).is_err() {
+            return false;
+        }
+
+        self.scan_in_flight.set(true);
+        let mut health = self.scan_health.borrow_mut();
+        health.requested += 1;
+        health.last_started = Some(Instant::now());
+        true
+    }
+
+    fn apply_pending_scan_results(self: &Rc<Self>) {
+        let latest = {
+            let receiver = self.scan_result_receiver.borrow();
+            let Some(receiver) = receiver.as_ref() else {
+                return;
+            };
+
+            let mut latest = None;
+            while let Ok(result) = receiver.try_recv() {
+                latest = Some(result);
+            }
+            latest
+        };
+
+        let Some(result) = latest else {
+            return;
+        };
+
+        self.scan_in_flight.set(false);
+        self.finish_scan_health(&result);
+        match result {
+            Ok(windows) => self.apply_scan_windows(windows),
+            Err(error) => self.apply_scan_error(error),
+        }
+    }
+
+    fn finish_scan_health(&self, result: &WindowScanResult) {
+        let now = Instant::now();
+        let mut health = self.scan_health.borrow_mut();
+        let duration = health
+            .last_started
+            .map(|started| now.saturating_duration_since(started));
+        health.last_started = None;
+        health.last_duration = duration;
+        if let Some(duration) = duration {
+            health.slowest_duration = Some(
+                health
+                    .slowest_duration
+                    .map(|slowest| slowest.max(duration))
+                    .unwrap_or(duration),
+            );
+        }
+
+        match result {
+            Ok(_) => {
+                health.completed += 1;
+                health.last_success = Some(now);
+                health.last_error = None;
             }
             Err(error) => {
-                tracing::warn!(?error, "scan failed");
-                self.status.set_text("Scan failed; see logs");
-                self.last_scan_status.replace(format!("Failed - {error:#}"));
+                health.failed += 1;
+                health.last_error = Some(error.clone());
             }
         }
     }
 
-    fn rebuild_list(self: &Rc<Self>, windows: &[EveWindow]) {
+    fn apply_scan_windows(self: &Rc<Self>, mut windows: Vec<EveWindow>) {
+        self.ensure_client_order(&windows);
+        self.sort_windows_by_client_order(&mut windows);
+        self.last_windows.replace(windows.clone());
+        self.status.set_text("Last scan complete");
+        self.count.set_text(&format_client_count(windows.len()));
+        self.last_scan_status
+            .replace(format!("Complete - {} clients detected", windows.len()));
+        self.empty.set_visible(windows.is_empty());
+        self.sync_list(&windows);
+        self.sync_cards(&windows);
+    }
+
+    fn apply_scan_error(&self, error: String) {
+        tracing::warn!(error = %error, "scan failed");
+        self.status.set_text("Scan failed; see logs");
+        self.last_scan_status.replace(format!("Failed - {error}"));
+    }
+
+    fn schedule_preview_capture(&self) {
+        let preview = self.config.borrow().preview.clone();
+        if !preview.enabled || self.preview_in_flight.get() {
+            return;
+        }
+
+        let now = Instant::now();
+        if self.preview_global_due.get().is_some_and(|due| due > now) {
+            return;
+        }
+
+        let windows = self.last_windows.borrow();
+        let global_fps_budget = preview_global_fps_budget(windows.len());
+        let cards = self.cards.borrow();
+        let next_due = self.preview_next_due.borrow();
+        let candidate = windows.iter().find_map(|window| {
+            let layout_key = window.layout_key();
+            let card = cards.get(&layout_key)?;
+            if preview.pause_minimized_clients && window.is_minimized {
+                return None;
+            }
+
+            let fps = if window.is_active {
+                if preview.pause_active_client {
+                    return None;
+                }
+                preview.active_fps_when_hide_active
+            } else if card.is_hovered() {
+                preview.hover_fps
+            } else {
+                preview.inactive_fps
+            };
+            if fps == 0 || next_due.get(&layout_key).is_some_and(|due| *due > now) {
+                return None;
+            }
+
+            let (target_width, target_height) = card.preview_size();
+            Some((layout_key, window.xid, target_width, target_height, fps))
+        });
+        drop(next_due);
+        drop(cards);
+        drop(windows);
+
+        let Some((layout_key, xid, target_width, target_height, fps)) = candidate else {
+            return;
+        };
+        let Some(sender) = &self.preview_request_sender else {
+            return;
+        };
+
+        let request = PreviewCaptureRequest {
+            layout_key: layout_key.clone(),
+            xid,
+            target_width,
+            target_height,
+        };
+        match sender.try_send(request) {
+            Ok(()) => {
+                self.preview_in_flight.set(true);
+                self.preview_health.borrow_mut().requested += 1;
+                self.preview_next_due.borrow_mut().insert(
+                    layout_key,
+                    now + Duration::from_millis(PreviewScheduler::frame_interval_ms(fps)),
+                );
+                self.preview_global_due
+                    .set(Some(now + Duration::from_millis(1_000 / global_fps_budget)));
+            }
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.preview_health.borrow_mut().dropped += 1;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                let mut health = self.preview_health.borrow_mut();
+                health.failed += 1;
+                health.last_error = Some("preview capture worker disconnected".to_string());
+            }
+        }
+    }
+
+    fn apply_pending_preview_frame(&self) {
+        let result = {
+            let receiver = self.preview_result_receiver.borrow();
+            receiver
+                .as_ref()
+                .and_then(|receiver| receiver.try_recv().ok())
+        };
+        let Some(result) = result else {
+            return;
+        };
+
+        self.preview_in_flight.set(false);
+        match result {
+            Ok(frame) => {
+                let frame_bytes = frame.rgba.len();
+                if let Some(card) = self.cards.borrow().get(&frame.layout_key) {
+                    card.set_preview_frame(frame.width, frame.height, frame.rgba);
+                }
+
+                let mut health = self.preview_health.borrow_mut();
+                health.completed += 1;
+                health.total_capture_duration += frame.capture_duration;
+                health.slowest_capture = Some(
+                    health
+                        .slowest_capture
+                        .map(|slowest| slowest.max(frame.capture_duration))
+                        .unwrap_or(frame.capture_duration),
+                );
+                health.last_source_pixels = frame.source_pixels;
+                health.last_frame_bytes = frame_bytes;
+                health.last_error = None;
+            }
+            Err(error) => {
+                let mut health = self.preview_health.borrow_mut();
+                health.failed += 1;
+                health.last_error = Some(error);
+            }
+        }
+    }
+
+    fn sync_list(self: &Rc<Self>, windows: &[EveWindow]) {
+        let next_order = windows
+            .iter()
+            .map(EveWindow::layout_key)
+            .collect::<Vec<_>>();
+        let order_changed = *self.list_order.borrow() != next_order;
+
+        if order_changed {
+            self.rebuild_list(windows, next_order);
+            return;
+        }
+
+        for (index, eve_window) in windows.iter().enumerate() {
+            let layout_key = eve_window.layout_key();
+            if let Some(row) = self.list_rows.borrow().get(&layout_key) {
+                row.update(eve_window, index, windows.len());
+            }
+        }
+    }
+
+    fn rebuild_list(self: &Rc<Self>, windows: &[EveWindow], next_order: Vec<String>) {
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
 
+        let mut rows = self.list_rows.borrow_mut();
+        rows.clear();
+
         for (index, eve_window) in windows.iter().enumerate() {
-            self.list
-                .append(&self.client_row(eve_window, index, windows.len()));
+            let layout_key = eve_window.layout_key();
+            let row = self.client_row(eve_window, index, windows.len());
+            self.list.append(row.widget());
+            rows.insert(layout_key, row);
         }
+
+        self.list_order.replace(next_order);
     }
 
     fn client_row(
@@ -939,12 +1438,9 @@ impl State {
         eve_window: &EveWindow,
         index: usize,
         window_count: usize,
-    ) -> gtk::ListBoxRow {
+    ) -> ClientListRow {
         let row = gtk::ListBoxRow::new();
         row.set_activatable(true);
-        if eve_window.is_active {
-            row.add_css_class("active-row");
-        }
 
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         root.set_margin_top(10);
@@ -979,10 +1475,6 @@ impl State {
         reorder.append(&move_down);
 
         let focus = gtk::Button::with_label("Focus");
-        if eve_window.is_active {
-            focus.set_label("Focused");
-            focus.set_sensitive(false);
-        }
 
         let layout_key = eve_window.layout_key();
         let move_up_key = layout_key.clone();
@@ -994,9 +1486,10 @@ impl State {
         move_down
             .connect_clicked(move |_| state.move_client_order(&move_down_key, OrderMove::Down));
 
-        let xid = eve_window.xid;
+        let xid = Rc::new(Cell::new(eve_window.xid));
+        let focus_xid = Rc::clone(&xid);
         let state = Rc::clone(self);
-        focus.connect_clicked(move |_| state.focus_window(xid));
+        focus.connect_clicked(move |_| state.focus_window(focus_xid.get()));
 
         root.append(&text);
         root.append(&active);
@@ -1004,20 +1497,32 @@ impl State {
         root.append(&focus);
         row.set_child(Some(&root));
 
-        let xid = eve_window.xid;
+        let activate_xid = Rc::clone(&xid);
         let state = Rc::clone(self);
-        row.connect_activate(move |_| state.focus_window(xid));
+        row.connect_activate(move |_| state.focus_window(activate_xid.get()));
 
+        let row = ClientListRow {
+            row,
+            name,
+            secondary,
+            active,
+            move_up,
+            move_down,
+            focus,
+            xid,
+        };
+        row.update(eve_window, index, window_count);
         row
     }
 
     fn ensure_client_order(&self, windows: &[EveWindow]) {
         let mut config = self.config.borrow_mut();
         let mut changed = false;
+        let mut known = config.client_order.iter().cloned().collect::<BTreeSet<_>>();
 
         for eve_window in windows {
             let layout_key = eve_window.layout_key();
-            if !config.client_order.contains(&layout_key) {
+            if known.insert(layout_key.clone()) {
                 config.client_order.push(layout_key);
                 changed = true;
             }
@@ -1032,28 +1537,27 @@ impl State {
 
     fn sort_windows_by_client_order(&self, windows: &mut [EveWindow]) {
         let config = self.config.borrow();
+        let order = config
+            .client_order
+            .iter()
+            .enumerate()
+            .map(|(index, key)| (key.as_str(), index))
+            .collect::<BTreeMap<_, _>>();
+
         windows.sort_by_key(|window| {
-            config
-                .client_order
-                .iter()
-                .position(|key| key == &window.layout_key())
+            order
+                .get(window.layout_key().as_str())
+                .copied()
                 .unwrap_or(usize::MAX)
         });
     }
 
     fn move_client_order(self: &Rc<Self>, layout_key: &str, direction: OrderMove) {
-        let Some(wm) = &self.wm else {
+        if self.wm.is_none() {
             return;
         };
 
-        let mut windows = match wm.scan_eve_windows() {
-            Ok(windows) => windows,
-            Err(error) => {
-                tracing::warn!(?error, "failed to scan before moving client order");
-                return;
-            }
-        };
-
+        let mut windows = self.cached_ordered_eve_windows();
         self.ensure_client_order(&windows);
         self.sort_windows_by_client_order(&mut windows);
 
@@ -1077,10 +1581,11 @@ impl State {
 
     fn save_visible_client_order(&self, visible_order: Vec<String>) {
         let mut config = self.config.borrow_mut();
+        let visible = visible_order.iter().collect::<BTreeSet<_>>();
         let mut hidden_order = config
             .client_order
             .iter()
-            .filter(|key| !visible_order.contains(key))
+            .filter(|key| !visible.contains(key))
             .cloned()
             .collect::<Vec<_>>();
 
@@ -1127,22 +1632,21 @@ impl State {
             return false;
         };
 
-        if wm
-            .scan_eve_windows()
-            .map(|windows| windows.iter().any(|window| window.is_active))
-            .unwrap_or(false)
-        {
-            return true;
-        }
-
         let Ok(Some(active_xid)) = wm.get_active_window() else {
             return false;
         };
 
+        if self
+            .last_windows
+            .borrow()
+            .iter()
+            .any(|window| window.xid == active_xid)
+        {
+            return true;
+        }
+
         self.cards.borrow().values().any(|card| {
-            wm.find_window_by_title(card.title())
-                .ok()
-                .flatten()
+            self.card_window_xid(card)
                 .map(|card_xid| card_xid == active_xid)
                 .unwrap_or(false)
         })
@@ -1168,13 +1672,7 @@ impl State {
     }
 
     fn cycle_client(self: &Rc<Self>, direction: CycleDirection) {
-        let windows = match self.ordered_eve_windows() {
-            Ok(windows) => windows,
-            Err(error) => {
-                tracing::warn!(?error, "failed to scan before cycling clients");
-                return;
-            }
-        };
+        let windows = self.cached_ordered_eve_windows();
 
         if windows.is_empty() {
             return;
@@ -1212,6 +1710,24 @@ impl State {
         self.ensure_client_order(&windows);
         self.sort_windows_by_client_order(&mut windows);
         Ok(windows)
+    }
+
+    fn cached_ordered_eve_windows(&self) -> Vec<EveWindow> {
+        let windows = self.last_windows.borrow().clone();
+        if !windows.is_empty() {
+            return windows;
+        }
+
+        match self.ordered_eve_windows() {
+            Ok(windows) => {
+                self.last_windows.replace(windows.clone());
+                windows
+            }
+            Err(error) => {
+                tracing::warn!(?error, "failed to scan clients for cached snapshot");
+                Vec::new()
+            }
+        }
     }
 
     fn sync_cards(self: &Rc<Self>, windows: &[EveWindow]) {
@@ -1256,10 +1772,13 @@ impl State {
 
     fn focus_window(&self, xid: u32) {
         if let Some(wm) = &self.wm {
-            if let Ok(windows) = wm.scan_eve_windows() {
-                if let Some(window) = windows.iter().find(|window| window.xid == xid) {
-                    self.last_focused_client.replace(Some(window.layout_key()));
-                }
+            if let Some(window) = self
+                .last_windows
+                .borrow()
+                .iter()
+                .find(|window| window.xid == xid)
+            {
+                self.last_focused_client.replace(Some(window.layout_key()));
             }
 
             if let Err(error) = wm.focus_window(xid) {
@@ -1276,9 +1795,7 @@ impl State {
             return;
         };
 
-        let Ok(windows) = wm.scan_eve_windows() else {
-            return;
-        };
+        let windows = self.cached_ordered_eve_windows();
 
         for eve_window in windows {
             if eve_window.xid == active_xid || eve_window.is_minimized {
@@ -1331,7 +1848,13 @@ impl State {
             }
         }
 
-        schedule_card_placement(title, safe_position, always_on_top, 0);
+        schedule_card_placement(
+            title,
+            safe_position,
+            always_on_top,
+            card.card_xid_handle(),
+            0,
+        );
     }
 
     fn save_card_positions(&self) {
@@ -1373,8 +1896,34 @@ impl State {
 
     fn card_position(&self, card: &ClientCard) -> Option<(i32, i32)> {
         let wm = self.wm.as_ref()?;
-        let card_xid = wm.find_window_by_title(card.title()).ok().flatten()?;
-        wm.window_position(card_xid).ok()
+        let card_xid = self.card_window_xid(card)?;
+        match wm.window_position(card_xid) {
+            Ok(position) => Some(position),
+            Err(error) => {
+                tracing::debug!(
+                    ?error,
+                    card_title = card.title(),
+                    "cached card XID failed during position lookup"
+                );
+                card.clear_card_xid();
+                let card_xid = self.card_window_xid(card)?;
+                wm.window_position(card_xid).ok()
+            }
+        }
+    }
+
+    fn card_window_xid(&self, card: &ClientCard) -> Option<u32> {
+        if let Some(xid) = card.card_xid() {
+            return Some(xid);
+        }
+
+        let xid = self
+            .wm
+            .as_ref()?
+            .find_window_by_title(card.title())
+            .ok()??;
+        card.set_card_xid(xid);
+        Some(xid)
     }
 
     fn set_cards_always_on_top(&self, enabled: bool) {
@@ -1401,7 +1950,6 @@ impl State {
         if enabled {
             self.refresh();
         } else {
-            self.save_card_positions();
             self.close_all_cards();
         }
     }
@@ -1411,6 +1959,25 @@ impl State {
         config.minimize_inactive_clients = enabled;
         if let Err(error) = config.save() {
             tracing::warn!(?error, "failed to save inactive-client minimize setting");
+        }
+    }
+
+    fn update_preview_config(&self, update: impl FnOnce(&mut PreviewConfig)) {
+        {
+            let mut config = self.config.borrow_mut();
+            update(&mut config.preview);
+            if let Err(error) = config.save() {
+                tracing::warn!(?error, "failed to save preview setting");
+            }
+        }
+
+        self.preview_next_due.borrow_mut().clear();
+        self.preview_global_due.set(None);
+        self.apply_card_settings();
+        if !self.config.borrow().preview.enabled {
+            for card in self.cards.borrow().values() {
+                card.clear_preview();
+            }
         }
     }
 
@@ -1558,11 +2125,7 @@ impl State {
             }
         }
 
-        let windows = self
-            .wm
-            .as_ref()
-            .and_then(|wm| wm.scan_eve_windows().ok())
-            .unwrap_or_default();
+        let windows = self.cached_ordered_eve_windows();
 
         for eve_window in &windows {
             if let Some(card) = self.cards.borrow().get(&eve_window.layout_key()) {
@@ -1571,6 +2134,7 @@ impl State {
                     card.title().to_string(),
                     position,
                     self.config.borrow().always_on_top,
+                    card.card_xid_handle(),
                     0,
                 );
             }
@@ -1580,7 +2144,7 @@ impl State {
     fn apply_card_size(&self) {
         let config = self.config.borrow();
         for card in self.cards.borrow().values() {
-            card.set_card_size(config.card_width, config.card_height);
+            card.apply_settings(&config);
         }
     }
 
@@ -1612,24 +2176,142 @@ impl State {
 
         let always_on_top = self.config.borrow().always_on_top;
         for card in self.cards.borrow().values() {
-            let Ok(Some(card_xid)) = wm.find_window_by_title(card.title()) else {
+            let Some(card_xid) = self.card_window_xid(card) else {
                 continue;
             };
             if let Err(error) = wm.set_always_on_top(card_xid, always_on_top) {
-                tracing::debug!(
-                    ?error,
-                    eve_xid = card.xid(),
-                    "failed to apply card window state"
-                );
+                tracing::debug!(?error, eve_xid = card.xid(), "cached card XID failed");
+                card.clear_card_xid();
+                let Some(card_xid) = self.card_window_xid(card) else {
+                    continue;
+                };
+                if let Err(error) = wm.set_always_on_top(card_xid, always_on_top) {
+                    tracing::debug!(
+                        ?error,
+                        eve_xid = card.xid(),
+                        "failed to apply card window state"
+                    );
+                }
             }
         }
     }
 
     fn close_all_cards(&self) {
+        if self.cards.borrow().is_empty() {
+            return;
+        }
+
+        self.save_card_positions();
         for card in self.cards.borrow().values() {
             card.close();
         }
         self.cards.borrow_mut().clear();
+    }
+}
+
+impl ClientListRow {
+    fn widget(&self) -> &gtk::ListBoxRow {
+        &self.row
+    }
+
+    fn update(&self, eve_window: &EveWindow, index: usize, window_count: usize) {
+        self.xid.set(eve_window.xid);
+        self.name.set_text(&eve_window.character_name);
+        self.secondary.set_text(&format_secondary(eve_window));
+        self.active
+            .set_text(if eve_window.is_active { "Active" } else { "" });
+        self.move_up.set_sensitive(index > 0);
+        self.move_down.set_sensitive(index + 1 < window_count);
+
+        if eve_window.is_active {
+            self.row.add_css_class("active-row");
+            self.focus.set_label("Focused");
+            self.focus.set_sensitive(false);
+        } else {
+            self.row.remove_css_class("active-row");
+            self.focus.set_label("Focus");
+            self.focus.set_sensitive(true);
+        }
+    }
+}
+
+impl ScanHealth {
+    fn diagnostics_text(&self) -> String {
+        let mut output = String::new();
+        output.push_str(&format!("Requests sent: {}\n", self.requested));
+        output.push_str(&format!("Requests skipped: {}\n", self.skipped));
+        output.push_str(&format!("Successful scans: {}\n", self.completed));
+        output.push_str(&format!("Failed scans: {}\n", self.failed));
+        output.push_str(&format!(
+            "Last duration: {}\n",
+            format_optional_duration(self.last_duration)
+        ));
+        output.push_str(&format!(
+            "Slowest duration: {}\n",
+            format_optional_duration(self.slowest_duration)
+        ));
+        output.push_str(&format!(
+            "Last success age: {}\n",
+            self.last_success
+                .map(|instant| format_duration(instant.elapsed()))
+                .unwrap_or_else(|| "Never".to_string())
+        ));
+        output.push_str(&format!(
+            "In-flight age: {}\n",
+            self.last_started
+                .map(|instant| format_duration(instant.elapsed()))
+                .unwrap_or_else(|| "None".to_string())
+        ));
+        output.push_str(&format!(
+            "Last error: {}\n\n",
+            self.last_error.as_deref().unwrap_or("None")
+        ));
+        output
+    }
+}
+
+impl PreviewHealth {
+    fn diagnostics_text(&self, client_count: usize) -> String {
+        let average = if self.completed == 0 {
+            None
+        } else {
+            Some(self.total_capture_duration / self.completed as u32)
+        };
+        let latency_within_budget =
+            average.is_none_or(|duration| duration <= PREVIEW_CAPTURE_LATENCY_BUDGET);
+
+        let mut output = String::new();
+        output.push_str(&format!(
+            "Current global capture budget: {} FPS\n",
+            preview_global_fps_budget(client_count)
+        ));
+        output.push_str("Fleet budgets: 5 clients=5 FPS, 10 clients=4 FPS, 15+=3 FPS\n");
+        output.push_str(&format!("Requests sent: {}\n", self.requested));
+        output.push_str(&format!("Frames completed: {}\n", self.completed));
+        output.push_str(&format!("Requests dropped: {}\n", self.dropped));
+        output.push_str(&format!("Capture failures: {}\n", self.failed));
+        output.push_str(&format!(
+            "Average capture: {}\n",
+            format_optional_duration(average)
+        ));
+        output.push_str(&format!(
+            "Slowest capture: {}\n",
+            format_optional_duration(self.slowest_capture)
+        ));
+        output.push_str(&format!("Latency budget met: {}\n", latency_within_budget));
+        output.push_str(&format!(
+            "Last source pixels: {}\n",
+            self.last_source_pixels
+        ));
+        output.push_str(&format!(
+            "Last rendered frame: {} KiB\n",
+            self.last_frame_bytes / 1024
+        ));
+        output.push_str(&format!(
+            "Last error: {}\n\n",
+            self.last_error.as_deref().unwrap_or("None")
+        ));
+        output
     }
 }
 
@@ -1661,6 +2343,20 @@ fn display_config_value(value: &str) -> &str {
         "Not set"
     } else {
         value
+    }
+}
+
+fn format_optional_duration(duration: Option<Duration>) -> String {
+    duration
+        .map(format_duration)
+        .unwrap_or_else(|| "Unknown".to_string())
+}
+
+fn format_duration(duration: Duration) -> String {
+    if duration.as_secs() == 0 {
+        format!("{} ms", duration.as_millis())
+    } else {
+        format!("{:.2} s", duration.as_secs_f64())
     }
 }
 
@@ -1837,6 +2533,64 @@ impl GlobalHotkeyBindings {
 
         None
     }
+}
+
+fn start_window_scan_worker() -> (mpsc::Sender<()>, mpsc::Receiver<WindowScanResult>) {
+    let (request_sender, request_receiver) = mpsc::channel();
+    let (result_sender, result_receiver) = mpsc::channel();
+
+    thread::spawn(move || {
+        let mut wm = X11WindowManager::connect();
+
+        while request_receiver.recv().is_ok() {
+            while request_receiver.try_recv().is_ok() {}
+
+            let result = match wm.as_ref() {
+                Ok(wm) => wm.scan_eve_windows().map_err(|error| format!("{error:#}")),
+                Err(error) => Err(format!("{error:#}")),
+            };
+
+            if result.is_err() {
+                wm = X11WindowManager::connect();
+            }
+
+            if result_sender.send(result).is_err() {
+                break;
+            }
+        }
+    });
+
+    (request_sender, result_receiver)
+}
+
+fn start_preview_capture_worker() -> (
+    mpsc::SyncSender<PreviewCaptureRequest>,
+    mpsc::Receiver<Result<PreviewFrame, String>>,
+) {
+    let (request_sender, request_receiver) = mpsc::sync_channel(1);
+    let (result_sender, result_receiver) = mpsc::channel();
+
+    thread::spawn(move || {
+        let mut capture = X11PreviewCapture::connect();
+
+        while let Ok(request) = request_receiver.recv() {
+            let result = match capture.as_ref() {
+                Ok(capture) => capture
+                    .capture(request)
+                    .map_err(|error| format!("{error:#}")),
+                Err(error) => Err(format!("{error:#}")),
+            };
+
+            if result.is_err() {
+                capture = X11PreviewCapture::connect();
+            }
+            if result_sender.send(result).is_err() {
+                break;
+            }
+        }
+    });
+
+    (request_sender, result_receiver)
 }
 
 fn run_global_hotkey_listener(
@@ -2244,20 +2998,27 @@ fn ensure_position_visible(position: (i32, i32), width: i32, height: i32) -> Opt
     fallback
 }
 
-fn schedule_card_placement(title: String, position: (i32, i32), always_on_top: bool, attempt: u8) {
+fn schedule_card_placement(
+    title: String,
+    position: (i32, i32),
+    always_on_top: bool,
+    card_xid: Rc<Cell<Option<u32>>>,
+    attempt: u8,
+) {
     gtk::glib::timeout_add_local_once(Duration::from_millis(100), move || {
         match X11WindowManager::connect() {
             Ok(wm) => match wm.find_window_by_title(&title) {
-                Ok(Some(card_xid)) => {
-                    if let Err(error) = wm.move_window(card_xid, position.0, position.1) {
+                Ok(Some(found_xid)) => {
+                    card_xid.set(Some(found_xid));
+                    if let Err(error) = wm.move_window(found_xid, position.0, position.1) {
                         tracing::debug!(?error, "failed to restore card position");
                     }
-                    if let Err(error) = wm.set_always_on_top(card_xid, always_on_top) {
+                    if let Err(error) = wm.set_always_on_top(found_xid, always_on_top) {
                         tracing::debug!(?error, "failed to set card always-on-top");
                     }
                 }
                 Ok(None) if attempt < 20 => {
-                    schedule_card_placement(title, position, always_on_top, attempt + 1);
+                    schedule_card_placement(title, position, always_on_top, card_xid, attempt + 1);
                 }
                 Ok(None) => tracing::debug!(title, "card window not found"),
                 Err(error) => tracing::debug!(?error, "failed to find card window"),
@@ -2357,4 +3118,17 @@ fn reload_css(provider: &gtk::CssProvider, active_border_color: &str) {
     .replace("ACTIVE_BORDER_COLOR", active_border_color);
 
     provider.load_from_data(&css);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_budget_tightens_for_larger_fleets() {
+        assert_eq!(preview_global_fps_budget(5), 5);
+        assert_eq!(preview_global_fps_budget(6), 4);
+        assert_eq!(preview_global_fps_budget(10), 4);
+        assert_eq!(preview_global_fps_budget(15), 3);
+    }
 }
