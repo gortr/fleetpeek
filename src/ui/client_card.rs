@@ -7,7 +7,9 @@ use crate::{config::AppConfig, eve_window::EveWindow};
 pub struct ClientCard {
     window: gtk::ApplicationWindow,
     root: gtk::Box,
+    preview_overlay: gtk::Overlay,
     picture: gtk::Picture,
+    preview_name: gtk::Label,
     name: gtk::Label,
     status: gtk::Label,
     title: String,
@@ -48,7 +50,20 @@ impl ClientCard {
         let picture = gtk::Picture::new();
         picture.set_can_shrink(true);
         picture.set_keep_aspect_ratio(true);
-        picture.set_visible(false);
+
+        let preview_name = gtk::Label::new(Some(&eve_window.character_name));
+        preview_name.set_halign(gtk::Align::Start);
+        preview_name.set_valign(gtk::Align::End);
+        preview_name.set_margin_start(8);
+        preview_name.set_margin_bottom(8);
+        preview_name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        preview_name.set_max_width_chars(28);
+        preview_name.add_css_class("preview-character-name");
+
+        let preview_overlay = gtk::Overlay::new();
+        preview_overlay.set_child(Some(&picture));
+        preview_overlay.add_overlay(&preview_name);
+        preview_overlay.set_visible(false);
 
         let name = gtk::Label::new(Some(&eve_window.character_name));
         name.set_xalign(0.0);
@@ -58,7 +73,7 @@ impl ClientCard {
         status.set_xalign(0.0);
         status.add_css_class("dim-label");
 
-        root.append(&picture);
+        root.append(&preview_overlay);
         root.append(&name);
         root.append(&status);
 
@@ -106,7 +121,9 @@ impl ClientCard {
         let card = Self {
             window,
             root,
+            preview_overlay,
             picture,
+            preview_name,
             name,
             status,
             title,
@@ -131,6 +148,7 @@ impl ClientCard {
     pub fn update(&self, eve_window: &EveWindow) {
         self.xid.set(eve_window.xid);
         self.name.set_text(&eve_window.character_name);
+        self.preview_name.set_text(&eve_window.character_name);
         self.status.set_text(if eve_window.is_active {
             "Active"
         } else if eve_window.is_minimized {
@@ -154,29 +172,47 @@ impl ClientCard {
     pub fn apply_settings(&self, config: &AppConfig) {
         let preview_enabled = config.preview.enabled;
         let height = if preview_enabled {
-            config.card_height.max(180)
+            ((config.card_width as f64 * 9.0 / 16.0).round() as i32).max(90)
         } else {
             config.card_height
         };
         self.set_card_size(config.card_width, height);
-        self.picture.set_visible(preview_enabled);
-        self.picture
-            .set_size_request((config.card_width - 24).max(1), (height - 72).max(1));
+        self.preview_overlay.set_visible(preview_enabled);
         self.window
             .set_opacity(config.card_opacity.clamp(0.35, 1.0));
 
-        if config.card_display_mode == "compact" {
+        if preview_enabled {
+            self.root.add_css_class("preview");
+            self.root.remove_css_class("compact");
+            self.root.set_spacing(0);
+            self.root.set_margin_top(0);
+            self.root.set_margin_bottom(0);
+            self.root.set_margin_start(0);
+            self.root.set_margin_end(0);
+            self.picture
+                .set_size_request(config.card_width.max(1), height.max(1));
+            self.name.set_visible(false);
+            self.status.set_visible(false);
+        } else if config.card_display_mode == "compact" {
+            self.root.remove_css_class("preview");
             self.root.add_css_class("compact");
+            self.name.set_visible(true);
             self.status.set_visible(false);
             self.root.set_spacing(0);
             self.root.set_margin_top(8);
             self.root.set_margin_bottom(8);
+            self.root.set_margin_start(12);
+            self.root.set_margin_end(12);
         } else {
+            self.root.remove_css_class("preview");
             self.root.remove_css_class("compact");
+            self.name.set_visible(true);
             self.status.set_visible(true);
             self.root.set_spacing(4);
             self.root.set_margin_top(10);
             self.root.set_margin_bottom(10);
+            self.root.set_margin_start(12);
+            self.root.set_margin_end(12);
         }
     }
 

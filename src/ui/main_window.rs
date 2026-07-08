@@ -3075,6 +3075,21 @@ fn reload_css(provider: &gtk::CssProvider, active_border_color: &str) {
         .client-card.active {
             border-color: ACTIVE_BORDER_COLOR;
         }
+        .client-card.preview {
+            background: #000;
+            border-color: transparent;
+            padding: 0;
+        }
+        .client-card.preview.active {
+            border-color: ACTIVE_BORDER_COLOR;
+        }
+        .preview-character-name {
+            background: rgba(0, 0, 0, 0.72);
+            color: #fff;
+            font-weight: 700;
+            padding: 4px 7px;
+            border-radius: 4px;
+        }
         .accent {
             color: @accent_color;
             font-weight: 700;
