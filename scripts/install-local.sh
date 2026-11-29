@@ -6,14 +6,14 @@ cd "$(dirname "$0")/.."
 cargo build --release
 
 install -Dm755 target/release/fleetpeek "$HOME/.local/bin/fleetpeek"
-install -Dm644 data/com.github.fleetpeek.desktop \
-    "$HOME/.local/share/applications/com.github.fleetpeek.desktop"
+install -Dm644 data/io.github.gortr.fleetpeek.desktop \
+    "$HOME/.local/share/applications/io.github.gortr.fleetpeek.desktop"
 sed -i "s|^Exec=.*|Exec=$HOME/.local/bin/fleetpeek|" \
-    "$HOME/.local/share/applications/com.github.fleetpeek.desktop"
-install -Dm644 data/metainfo/com.github.fleetpeek.metainfo.xml \
-    "$HOME/.local/share/metainfo/com.github.fleetpeek.metainfo.xml"
-install -Dm644 data/icons/hicolor/scalable/apps/com.github.fleetpeek.svg \
-    "$HOME/.local/share/icons/hicolor/scalable/apps/com.github.fleetpeek.svg"
+    "$HOME/.local/share/applications/io.github.gortr.fleetpeek.desktop"
+install -Dm644 data/metainfo/io.github.gortr.fleetpeek.metainfo.xml \
+    "$HOME/.local/share/metainfo/io.github.gortr.fleetpeek.metainfo.xml"
+install -Dm644 data/icons/hicolor/scalable/apps/io.github.gortr.fleetpeek.svg \
+    "$HOME/.local/share/icons/hicolor/scalable/apps/io.github.gortr.fleetpeek.svg"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$HOME/.local/share/applications" || true

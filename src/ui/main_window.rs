@@ -41,14 +41,18 @@ struct State {
     global_hotkey_status: Arc<Mutex<HotkeyRuntimeStatus>>,
     css_provider: gtk::CssProvider,
     scan_source: RefCell<Option<gtk::glib::SourceId>>,
-    scan_request_sender: Option<mpsc::Sender<()>>,
+    poll_source: RefCell<Option<gtk::glib::SourceId>>,
+    hotkey_source: RefCell<Option<gtk::glib::SourceId>>,
+    shutting_down: Cell<bool>,
+    scan_request_sender: RefCell<Option<mpsc::Sender<()>>>,
     scan_result_receiver: RefCell<Option<mpsc::Receiver<WindowScanResult>>>,
     scan_in_flight: Cell<bool>,
     scan_health: RefCell<ScanHealth>,
-    preview_request_sender: Option<mpsc::SyncSender<PreviewCaptureRequest>>,
-    preview_result_receiver: RefCell<Option<mpsc::Receiver<Result<PreviewFrame, String>>>>,
+    preview_request_sender: RefCell<Option<mpsc::SyncSender<PreviewCaptureRequest>>>,
+    preview_result_receiver: RefCell<Option<mpsc::Receiver<PreviewCaptureResult>>>,
     preview_in_flight: Cell<bool>,
     preview_next_due: RefCell<BTreeMap<String, Instant>>,
+    preview_failures: RefCell<BTreeMap<String, u8>>,
     preview_global_due: Cell<Option<Instant>>,
     preview_health: RefCell<PreviewHealth>,
     settings_window: RefCell<Option<gtk::ApplicationWindow>>,
@@ -120,6 +124,7 @@ struct ClientListRow {
 }
 
 type WindowScanResult = Result<Vec<EveWindow>, String>;
+type PreviewCaptureResult = (String, Result<Option<PreviewFrame>, String>);
 
 #[derive(Clone, Debug, Default)]
 struct ScanHealth {
@@ -138,12 +143,14 @@ struct ScanHealth {
 struct PreviewHealth {
     requested: u64,
     completed: u64,
+    unchanged: u64,
     dropped: u64,
     failed: u64,
     total_capture_duration: Duration,
     slowest_capture: Option<Duration>,
     last_source_pixels: u64,
     last_frame_bytes: usize,
+    last_capture_path: Option<&'static str>,
     last_error: Option<String>,
 }
 
@@ -155,6 +162,10 @@ fn preview_global_fps_budget(client_count: usize) -> u64 {
         6..=10 => 4,
         _ => 3,
     }
+}
+
+fn preview_error_backoff(failures: u8) -> Duration {
+    Duration::from_secs(1_u64 << failures.saturating_sub(1).min(5))
 }
 
 impl Default for HotkeyRuntimeStatus {
@@ -269,14 +280,18 @@ impl FleetPeekMainWindow {
             global_hotkey_status,
             css_provider,
             scan_source: RefCell::new(None),
-            scan_request_sender,
+            poll_source: RefCell::new(None),
+            hotkey_source: RefCell::new(None),
+            shutting_down: Cell::new(false),
+            scan_request_sender: RefCell::new(scan_request_sender),
             scan_result_receiver: RefCell::new(scan_result_receiver),
             scan_in_flight: Cell::new(false),
             scan_health: RefCell::new(ScanHealth::default()),
-            preview_request_sender,
+            preview_request_sender: RefCell::new(preview_request_sender),
             preview_result_receiver: RefCell::new(preview_result_receiver),
             preview_in_flight: Cell::new(false),
             preview_next_due: RefCell::new(BTreeMap::new()),
+            preview_failures: RefCell::new(BTreeMap::new()),
             preview_global_due: Cell::new(None),
             preview_health: RefCell::new(PreviewHealth::default()),
             settings_window: RefCell::new(None),
@@ -321,6 +336,12 @@ impl FleetPeekMainWindow {
         state.start_global_hotkeys();
         state.start_scan_result_poll();
 
+        let shutdown_state = Rc::clone(&state);
+        window.connect_close_request(move |_| {
+            shutdown_state.shutdown();
+            gtk::glib::Propagation::Proceed
+        });
+
         state.refresh();
         state.restart_scan_timer();
 
@@ -356,23 +377,33 @@ impl State {
         });
 
         let state = Rc::clone(self);
-        gtk::glib::timeout_add_local(Duration::from_millis(30), move || {
+        let source = gtk::glib::timeout_add_local(Duration::from_millis(30), move || {
+            if state.shutting_down.get() {
+                return gtk::glib::ControlFlow::Break;
+            }
+
             while let Ok(action) = receiver.try_recv() {
                 state.run_hotkey_action_from_shortcut(action);
             }
 
             gtk::glib::ControlFlow::Continue
         });
+        *self.hotkey_source.borrow_mut() = Some(source);
     }
 
     fn start_scan_result_poll(self: &Rc<Self>) {
         let state = Rc::clone(self);
-        gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
+        let source = gtk::glib::timeout_add_local(Duration::from_millis(50), move || {
+            if state.shutting_down.get() {
+                return gtk::glib::ControlFlow::Break;
+            }
+
             state.apply_pending_scan_results();
             state.apply_pending_preview_frame();
             state.schedule_preview_capture();
             gtk::glib::ControlFlow::Continue
         });
+        *self.poll_source.borrow_mut() = Some(source);
     }
 
     fn show_settings_window(self: &Rc<Self>) {
@@ -1133,14 +1164,16 @@ impl State {
                     } else {
                         for window in windows {
                             output.push_str(&format!(
-                                "XID {} | PID {} | {} | {}\n",
+                                "XID {} | PID {} | {} | {} | class={} | process={}\n",
                                 window.xid,
                                 window
                                     .pid
                                     .map(|pid| pid.to_string())
                                     .unwrap_or_else(|| "unknown".to_string()),
                                 window.reason,
-                                window.title
+                                window.title,
+                                window.wm_class.as_deref().unwrap_or("unknown"),
+                                window.process_command.as_deref().unwrap_or("unknown")
                             ));
                         }
                     }
@@ -1154,6 +1187,10 @@ impl State {
     }
 
     fn refresh(self: &Rc<Self>) {
+        if self.shutting_down.get() {
+            return;
+        }
+
         if self.wm.is_none() {
             self.status.set_text("X11 display is unavailable");
             self.count.set_text("0 detected");
@@ -1182,12 +1219,17 @@ impl State {
     }
 
     fn request_window_scan(&self) -> bool {
+        if self.shutting_down.get() {
+            return false;
+        }
+
         if self.scan_in_flight.get() {
             self.scan_health.borrow_mut().skipped += 1;
             return true;
         }
 
-        let Some(sender) = &self.scan_request_sender else {
+        let sender = self.scan_request_sender.borrow();
+        let Some(sender) = sender.as_ref() else {
             return false;
         };
 
@@ -1278,6 +1320,10 @@ impl State {
     }
 
     fn schedule_preview_capture(&self) {
+        if self.shutting_down.get() {
+            return;
+        }
+
         let preview = self.config.borrow().preview.clone();
         if !preview.enabled || self.preview_in_flight.get() {
             return;
@@ -1323,7 +1369,8 @@ impl State {
         let Some((layout_key, xid, target_width, target_height, fps)) = candidate else {
             return;
         };
-        let Some(sender) = &self.preview_request_sender else {
+        let sender = self.preview_request_sender.borrow();
+        let Some(sender) = sender.as_ref() else {
             return;
         };
 
@@ -1362,13 +1409,13 @@ impl State {
                 .as_ref()
                 .and_then(|receiver| receiver.try_recv().ok())
         };
-        let Some(result) = result else {
+        let Some((layout_key, result)) = result else {
             return;
         };
 
         self.preview_in_flight.set(false);
         match result {
-            Ok(frame) => {
+            Ok(Some(frame)) => {
                 let frame_bytes = frame.rgba.len();
                 if let Some(card) = self.cards.borrow().get(&frame.layout_key) {
                     card.set_preview_frame(frame.width, frame.height, frame.rgba);
@@ -1385,9 +1432,24 @@ impl State {
                 );
                 health.last_source_pixels = frame.source_pixels;
                 health.last_frame_bytes = frame_bytes;
+                health.last_capture_path = Some(frame.capture_path);
                 health.last_error = None;
+                self.preview_failures.borrow_mut().remove(&layout_key);
+            }
+            Ok(None) => {
+                self.preview_health.borrow_mut().unchanged += 1;
+                self.preview_failures.borrow_mut().remove(&layout_key);
             }
             Err(error) => {
+                let failures = {
+                    let mut failures = self.preview_failures.borrow_mut();
+                    let failures = failures.entry(layout_key.clone()).or_default();
+                    *failures = failures.saturating_add(1);
+                    *failures
+                };
+                self.preview_next_due
+                    .borrow_mut()
+                    .insert(layout_key, Instant::now() + preview_error_backoff(failures));
                 let mut health = self.preview_health.borrow_mut();
                 health.failed += 1;
                 health.last_error = Some(error);
@@ -1972,6 +2034,7 @@ impl State {
         }
 
         self.preview_next_due.borrow_mut().clear();
+        self.preview_failures.borrow_mut().clear();
         self.preview_global_due.set(None);
         self.apply_card_settings();
         if !self.config.borrow().preview.enabled {
@@ -2156,6 +2219,10 @@ impl State {
     }
 
     fn restart_scan_timer(self: &Rc<Self>) {
+        if self.shutting_down.get() {
+            return;
+        }
+
         if let Some(source) = self.scan_source.borrow_mut().take() {
             source.remove();
         }
@@ -2163,6 +2230,10 @@ impl State {
         let interval = self.config.borrow().scan_interval_ms;
         let timer_state = Rc::clone(self);
         let source = gtk::glib::timeout_add_local(Duration::from_millis(interval), move || {
+            if timer_state.shutting_down.get() {
+                return gtk::glib::ControlFlow::Break;
+            }
+
             timer_state.refresh();
             gtk::glib::ControlFlow::Continue
         });
@@ -2206,6 +2277,49 @@ impl State {
             card.close();
         }
         self.cards.borrow_mut().clear();
+    }
+
+    fn shutdown(&self) {
+        if self.shutting_down.replace(true) {
+            return;
+        }
+
+        self.close_all_cards();
+
+        let settings_window = self.settings_window.borrow_mut().take();
+        if let Some(window) = settings_window {
+            window.close();
+        }
+        let diagnostics_window = self.diagnostics_window.borrow_mut().take();
+        if let Some(window) = diagnostics_window {
+            window.close();
+        }
+        let help_window = self.help_window.borrow_mut().take();
+        if let Some(window) = help_window {
+            window.close();
+        }
+
+        if let Some(source) = self.scan_source.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(source) = self.poll_source.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(source) = self.hotkey_source.borrow_mut().take() {
+            source.remove();
+        }
+
+        self.scan_request_sender.borrow_mut().take();
+        self.preview_request_sender.borrow_mut().take();
+        self.scan_result_receiver.borrow_mut().take();
+        self.preview_result_receiver.borrow_mut().take();
+        self.scan_in_flight.set(false);
+        self.preview_in_flight.set(false);
+        self.preview_next_due.borrow_mut().clear();
+        self.preview_failures.borrow_mut().clear();
+        self.preview_global_due.set(None);
+
+        self.app.quit();
     }
 }
 
@@ -2288,6 +2402,7 @@ impl PreviewHealth {
         output.push_str("Fleet budgets: 5 clients=5 FPS, 10 clients=4 FPS, 15+=3 FPS\n");
         output.push_str(&format!("Requests sent: {}\n", self.requested));
         output.push_str(&format!("Frames completed: {}\n", self.completed));
+        output.push_str(&format!("Unchanged frames skipped: {}\n", self.unchanged));
         output.push_str(&format!("Requests dropped: {}\n", self.dropped));
         output.push_str(&format!("Capture failures: {}\n", self.failed));
         output.push_str(&format!(
@@ -2306,6 +2421,10 @@ impl PreviewHealth {
         output.push_str(&format!(
             "Last rendered frame: {} KiB\n",
             self.last_frame_bytes / 1024
+        ));
+        output.push_str(&format!(
+            "Last capture path: {}\n",
+            self.last_capture_path.unwrap_or("None")
         ));
         output.push_str(&format!(
             "Last error: {}\n\n",
@@ -2565,16 +2684,17 @@ fn start_window_scan_worker() -> (mpsc::Sender<()>, mpsc::Receiver<WindowScanRes
 
 fn start_preview_capture_worker() -> (
     mpsc::SyncSender<PreviewCaptureRequest>,
-    mpsc::Receiver<Result<PreviewFrame, String>>,
+    mpsc::Receiver<PreviewCaptureResult>,
 ) {
-    let (request_sender, request_receiver) = mpsc::sync_channel(1);
+    let (request_sender, request_receiver) = mpsc::sync_channel::<PreviewCaptureRequest>(1);
     let (result_sender, result_receiver) = mpsc::channel();
 
     thread::spawn(move || {
         let mut capture = X11PreviewCapture::connect();
 
         while let Ok(request) = request_receiver.recv() {
-            let result = match capture.as_ref() {
+            let layout_key = request.layout_key.clone();
+            let result = match capture.as_mut() {
                 Ok(capture) => capture
                     .capture(request)
                     .map_err(|error| format!("{error:#}")),
@@ -2584,7 +2704,7 @@ fn start_preview_capture_worker() -> (
             if result.is_err() {
                 capture = X11PreviewCapture::connect();
             }
-            if result_sender.send(result).is_err() {
+            if result_sender.send((layout_key, result)).is_err() {
                 break;
             }
         }
@@ -3145,5 +3265,12 @@ mod tests {
         assert_eq!(preview_global_fps_budget(6), 4);
         assert_eq!(preview_global_fps_budget(10), 4);
         assert_eq!(preview_global_fps_budget(15), 3);
+    }
+
+    #[test]
+    fn preview_errors_back_off_exponentially_with_a_cap() {
+        assert_eq!(preview_error_backoff(1), Duration::from_secs(1));
+        assert_eq!(preview_error_backoff(4), Duration::from_secs(8));
+        assert_eq!(preview_error_backoff(20), Duration::from_secs(32));
     }
 }

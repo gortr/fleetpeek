@@ -1,3 +1,5 @@
+use std::fs;
+
 use anyhow::{Context, Result};
 use x11rb::{
     connection::Connection,
@@ -10,7 +12,10 @@ use x11rb::{
     CURRENT_TIME,
 };
 
-use crate::eve_window::{eve_client_rejection_reason, extract_character_name, EveWindow};
+use crate::eve_window::{
+    eve_client_rejection_reason, eve_client_rejection_reason_with_identity, extract_character_name,
+    EveWindow,
+};
 
 pub struct X11WindowManager {
     conn: RustConnection,
@@ -23,6 +28,8 @@ pub struct IgnoredWindow {
     pub xid: Window,
     pub pid: Option<u32>,
     pub title: String,
+    pub wm_class: Option<String>,
+    pub process_command: Option<String>,
     pub reason: String,
 }
 
@@ -31,6 +38,7 @@ struct Atoms {
     net_client_list: Atom,
     net_wm_name: Atom,
     wm_name: Atom,
+    wm_class: Atom,
     net_wm_pid: Atom,
     net_active_window: Atom,
     net_wm_state: Atom,
@@ -72,9 +80,29 @@ impl X11WindowManager {
                 continue;
             }
 
+            let pid = self.window_pid(xid)?;
+            let wm_class = self.window_class(xid)?;
+            let process_command = pid.and_then(process_command);
+            if let Some(reason) = eve_client_rejection_reason_with_identity(
+                &raw_title,
+                wm_class.as_deref(),
+                process_command.as_deref(),
+            ) {
+                tracing::debug!(
+                    xid,
+                    ?pid,
+                    title = %raw_title,
+                    wm_class = ?wm_class,
+                    process_command = ?process_command,
+                    reason = reason.as_str(),
+                    "ignored title-matching non-game window"
+                );
+                continue;
+            }
+
             windows.push(EveWindow {
                 xid,
-                pid: self.window_pid(xid)?,
+                pid,
                 character_name: extract_character_name(&raw_title),
                 is_active: active == Some(xid),
                 is_minimized: self.is_minimized(xid)?,
@@ -98,7 +126,14 @@ impl X11WindowManager {
             let Some(title) = self.window_title(xid)? else {
                 continue;
             };
-            let Some(reason) = eve_client_rejection_reason(&title) else {
+            let pid = self.window_pid(xid)?;
+            let wm_class = self.window_class(xid)?;
+            let process_command = pid.and_then(process_command);
+            let Some(reason) = eve_client_rejection_reason_with_identity(
+                &title,
+                wm_class.as_deref(),
+                process_command.as_deref(),
+            ) else {
                 continue;
             };
             if !should_log_rejected_window(&title) {
@@ -107,8 +142,10 @@ impl X11WindowManager {
 
             ignored.push(IgnoredWindow {
                 xid,
-                pid: self.window_pid(xid)?,
+                pid,
                 title,
+                wm_class,
+                process_command,
                 reason: reason.as_str().to_string(),
             });
         }
@@ -307,6 +344,11 @@ impl X11WindowManager {
         Ok(reply.value32().and_then(|mut values| values.next()))
     }
 
+    fn window_class(&self, xid: Window) -> Result<Option<String>> {
+        self.read_string_property(xid, self.atoms.wm_class)
+            .map(|value| value.map(|value| value.replace('\0', " ")))
+    }
+
     fn is_minimized(&self, xid: Window) -> Result<bool> {
         let states = self.window_states(xid)?;
         Ok(states.contains(&self.atoms.net_wm_state_hidden))
@@ -355,6 +397,7 @@ impl Atoms {
             net_client_list: intern(conn, b"_NET_CLIENT_LIST")?,
             net_wm_name: intern(conn, b"_NET_WM_NAME")?,
             wm_name: AtomEnum::WM_NAME.into(),
+            wm_class: AtomEnum::WM_CLASS.into(),
             net_wm_pid: intern(conn, b"_NET_WM_PID")?,
             net_active_window: intern(conn, b"_NET_ACTIVE_WINDOW")?,
             net_wm_state: intern(conn, b"_NET_WM_STATE")?,
@@ -364,6 +407,24 @@ impl Atoms {
             wm_change_state: intern(conn, b"WM_CHANGE_STATE")?,
         })
     }
+}
+
+fn process_command(pid: u32) -> Option<String> {
+    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if bytes.is_empty() {
+        return fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|value| value.trim().to_string());
+    }
+
+    Some(
+        bytes
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 fn intern(conn: &RustConnection, name: &[u8]) -> Result<Atom> {

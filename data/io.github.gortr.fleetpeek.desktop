@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=FleetPeek
+Comment=Linux/X11 EVE Online multibox client switcher
+Exec=fleetpeek
+Icon=io.github.gortr.fleetpeek
+Terminal=false
+Categories=Utility;
+Keywords=EVE;Online;Multibox;Preview;Switcher;X11;
+StartupNotify=true

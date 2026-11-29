@@ -8,7 +8,8 @@ FleetPeek includes experimental, opt-in X11 live previews. They are disabled by 
 
 ## Current Features
 
-- Detects EVE client windows with titles like `EVE - Character Name`.
+- Detects EVE client windows using title, X11 window class, and process-command evidence.
+- Rejects browser/webview windows even when a page title resembles an EVE client title.
 - Ignores launcher/helper/generic EVE windows until a real character window appears.
 - Shows detected clients in the main window.
 - Lets users reorder clients for future hotkey cycling.
@@ -25,6 +26,19 @@ FleetPeek includes experimental, opt-in X11 live previews. They are disabled by 
 ## Target Platform
 
 The first target is Linux Mint running an X11/Xorg session. Wayland support may be added later, but X11 is the initial path because EVE under Wine/Proton/Lutris commonly exposes windows through X11-compatible tooling.
+
+## Download
+
+Download the latest `FleetPeek-<version>-x86_64.AppImage` from the [Releases page](https://github.com/gortr/fleetpeek/releases), then make it executable and run it:
+
+```sh
+chmod +x FleetPeek-*-x86_64.AppImage
+./FleetPeek-*-x86_64.AppImage
+```
+
+FleetPeek needs an X11/Xorg session. If the AppImage does not start, install your distribution's FUSE 2 package (on Linux Mint and Ubuntu: `libfuse2`, or `libfuse2t64` on newer releases).
+
+To build from source instead, see below.
 
 ## Dependencies
 
@@ -62,6 +76,14 @@ To run the standard local verification pass:
 scripts/check.sh
 ```
 
+To build an AppImage for testing:
+
+```sh
+scripts/build-appimage.sh
+```
+
+The resulting artifact is written under `dist/`.
+
 ## Local Install
 
 For local desktop testing, use the install helper:
@@ -74,9 +96,9 @@ This builds a release binary and installs FleetPeek under the current user's hom
 
 ```text
 ~/.local/bin/fleetpeek
-~/.local/share/applications/com.github.fleetpeek.desktop
-~/.local/share/metainfo/com.github.fleetpeek.metainfo.xml
-~/.local/share/icons/hicolor/scalable/apps/com.github.fleetpeek.svg
+~/.local/share/applications/io.github.gortr.fleetpeek.desktop
+~/.local/share/metainfo/io.github.gortr.fleetpeek.metainfo.xml
+~/.local/share/icons/hicolor/scalable/apps/io.github.gortr.fleetpeek.svg
 ```
 
 After install, FleetPeek should appear in your desktop environment's app launcher. If it does not appear immediately, log out and back in, restart your launcher/menu, or run:
@@ -108,6 +130,10 @@ Config is stored at:
 ```
 
 The `~` prefix means `$HOME`, so the full path depends on the Linux username running FleetPeek.
+
+## How It Was Built
+
+FleetPeek was built with OpenAI Codex working under my direction. I defined the features and behavior, reviewed the changes, and test each version on my own Linux Mint multibox setup. Issues and pull requests are read and answered by me.
 
 ## License
 
@@ -299,13 +325,13 @@ If your change improves the project, please share it back so the wider EVE Linux
 
 ## Packaging Roadmap
 
-FleetPeek currently runs from source with `cargo run`.
+FleetPeek is published as an AppImage on the [Releases page](https://github.com/gortr/fleetpeek/releases) and can also be built from source with `cargo run`.
 
 Basic Linux desktop integration files are available under `data/`:
 
-- `data/com.github.fleetpeek.desktop`
-- `data/metainfo/com.github.fleetpeek.metainfo.xml`
-- `data/icons/hicolor/scalable/apps/com.github.fleetpeek.svg`
+- `data/io.github.gortr.fleetpeek.desktop`
+- `data/metainfo/io.github.gortr.fleetpeek.metainfo.xml`
+- `data/icons/hicolor/scalable/apps/io.github.gortr.fleetpeek.svg`
 
 Manual local install notes are in `packaging/README.md`.
 
@@ -319,14 +345,13 @@ scripts/uninstall-local.sh
 
 Planned packaging work:
 
-- AppImage build.
 - Flatpak manifest.
 - System tray integration with a right-click menu for show/hide, settings, card visibility, and quit.
 
-AppImage will likely be the simpler first portable package. Flatpak may need additional care for X11 access, window control, and sandbox permissions.
+An AppImage is published with each release. Flatpak may need additional care for X11 access, window control, and sandbox permissions.
 
 ## Preview Roadmap
 
-Live previews are opt-in and disabled by default, preserving FleetPeek's low-overhead card-only mode. The current experimental backend performs X11 capture on a worker thread, scales frames before they reach GTK, pauses minimized or active clients when configured, and applies fleet-size global FPS budgets.
+Live previews are opt-in and disabled by default, preserving FleetPeek's low-overhead card-only mode. The current experimental backend performs X11 capture on a worker thread, prefers MIT-SHM with Composite/DAMAGE change tracking, scales frames before they reach GTK, pauses minimized or active clients when configured, and applies fleet-size global FPS budgets.
 
-The capability probe reports MIT-SHM, Composite, and DAMAGE support. Moving the experimental core capture path to that preferred lower-copy path is the next preview performance milestone.
+When the preferred extensions are unavailable or fail at runtime, FleetPeek falls back to core X11 capture. Diagnostics reports the path used, unchanged frames skipped through DAMAGE, capture failures, and per-client retry backoff.

@@ -4,7 +4,7 @@ use crate::ui::main_window::FleetPeekMainWindow;
 
 pub fn run() {
     let app = gtk::Application::builder()
-        .application_id("com.github.fleetpeek")
+        .application_id("io.github.gortr.fleetpeek")
         .build();
 
     app.connect_activate(|app| {

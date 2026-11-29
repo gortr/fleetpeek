@@ -29,6 +29,8 @@ pub enum DetectionRejection {
     GenericTitle,
     MissingEvePrefix,
     EmptyCharacterName,
+    BrowserWindow,
+    UnverifiedGameProcess,
 }
 
 impl DetectionRejection {
@@ -39,6 +41,10 @@ impl DetectionRejection {
             Self::GenericTitle => "generic title awaiting character name",
             Self::MissingEvePrefix => "title does not start with EVE -",
             Self::EmptyCharacterName => "empty character name",
+            Self::BrowserWindow => "browser/webview window",
+            Self::UnverifiedGameProcess => {
+                "title matched but game process identity was not verified"
+            }
         }
     }
 }
@@ -93,6 +99,54 @@ pub fn eve_client_rejection_reason(title: &str) -> Option<DetectionRejection> {
     }
 
     None
+}
+
+pub fn eve_client_rejection_reason_with_identity(
+    title: &str,
+    wm_class: Option<&str>,
+    process_command: Option<&str>,
+) -> Option<DetectionRejection> {
+    if let Some(reason) = eve_client_rejection_reason(title) {
+        return Some(reason);
+    }
+
+    let identity = format!(
+        "{} {}",
+        wm_class.unwrap_or_default(),
+        process_command.unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    let browser_markers = [
+        "firefox",
+        "chrome",
+        "chromium",
+        "brave-browser",
+        "vivaldi",
+        "opera",
+        "microsoft-edge",
+        "qtwebengine",
+        "webkit",
+    ];
+    if browser_markers
+        .iter()
+        .any(|marker| identity.contains(marker))
+    {
+        return Some(DetectionRejection::BrowserWindow);
+    }
+
+    let game_markers = [
+        "exefile.exe",
+        "eve.exe",
+        "eveonline",
+        "eve online",
+        "steam_app_8500",
+        "tranquility",
+    ];
+    if game_markers.iter().any(|marker| identity.contains(marker)) {
+        return None;
+    }
+
+    Some(DetectionRejection::UnverifiedGameProcess)
 }
 
 fn strip_trailing_bracket_sections(input: &str) -> &str {
@@ -159,5 +213,29 @@ mod tests {
             Some(DetectionRejection::GenericTitle)
         );
         assert_eq!(eve_client_rejection_reason("EVE - Ada Lovelace"), None);
+    }
+
+    #[test]
+    fn requires_game_identity_and_rejects_browser_titles() {
+        assert_eq!(
+            eve_client_rejection_reason_with_identity(
+                "EVE - Browser Tab",
+                Some("firefox"),
+                Some("/usr/lib/firefox/firefox")
+            ),
+            Some(DetectionRejection::BrowserWindow)
+        );
+        assert_eq!(
+            eve_client_rejection_reason_with_identity(
+                "EVE - Ada Lovelace",
+                Some("steam_app_8500"),
+                Some("/games/eve/Exefile.exe")
+            ),
+            None
+        );
+        assert_eq!(
+            eve_client_rejection_reason_with_identity("EVE - Suspicious", Some("unknown"), None),
+            Some(DetectionRejection::UnverifiedGameProcess)
+        );
     }
 }

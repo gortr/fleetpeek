@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.gortr.fleetpeek</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>FleetPeek</name>
+  <summary>Linux/X11 EVE Online multibox client switcher</summary>
+  <developer id="io.github.gortr">
+    <name>Rigoberto Gort</name>
+  </developer>
+  <description>
+    <p>
+      FleetPeek is a lightweight Linux desktop app for EVE Online multiboxing.
+      It detects EVE client windows, shows reorderable clients and floating
+      cards, and focuses selected clients without broadcasting input.
+    </p>
+    <p>
+      FleetPeek is X11-first. Wayland support may require different desktop
+      permissions and APIs in the future.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/gortr/fleetpeek</url>
+  <url type="bugtracker">https://github.com/gortr/fleetpeek/issues</url>
+  <launchable type="desktop-id">io.github.gortr.fleetpeek.desktop</launchable>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-06-12" />
+  </releases>
+</component>

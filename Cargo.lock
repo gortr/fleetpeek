@@ -152,6 +152,7 @@ dependencies = [
  "anyhow",
  "dirs",
  "gtk4",
+ "rustix",
  "serde",
  "serde_json",
  "tracing",
