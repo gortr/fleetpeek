@@ -6,6 +6,10 @@ FleetPeek detects running EVE Online client windows, shows each character in a G
 
 FleetPeek includes experimental, opt-in X11 live previews. They are disabled by default so the current low-overhead card-only mode remains available for larger fleets and performance-sensitive systems.
 
+![FleetPeek floating cards with live previews of three EVE clients, shown over an EVE client](screenshots/FleetPeekInGame.png)
+
+*Floating client cards with experimental live previews (top right), shown over an EVE client.*
+
 ## Current Features
 
 - Detects EVE client windows using title, X11 window class, and process-command evidence.
@@ -22,6 +26,40 @@ FleetPeek includes experimental, opt-in X11 live previews. They are disabled by 
 - Restricts global hotkey actions to FleetPeek/EVE context so hotkeys do not fire while unrelated applications are active.
 - Provides Diagnostics with detected clients, ignored windows, config/log paths, and hotkey grab status.
 - Optional file logging with retention controls.
+
+## Screenshots
+
+### Main Window
+
+The main window lists detected clients in cycling order. Use `Up` and `Down` to reorder them, and `Focus` to bring a client to the front.
+
+![FleetPeek main window listing three detected EVE clients with Up, Down, and Focus buttons](screenshots/FleetPeekMainWithClients.png)
+
+### Settings
+
+| Cards | Preview |
+| :---: | :---: |
+| ![Cards settings: card visibility, active border color, size, opacity, and display mode](screenshots/FleetPeekSettingsCards.png) | ![Preview settings: live preview toggle, per-state FPS, and pause options](screenshots/FleetPeekSettingsPreview.png) |
+| **Hotkeys** | **Logging** |
+| ![Hotkeys settings: cycle next, cycle previous, and toggle cards bindings](screenshots/FleetPeekSettingsHotkeys.png) | ![Logging settings: log file toggle and retention](screenshots/FleetPeekSettingsLogging.png) |
+| **Advanced** | |
+| ![Advanced settings: minimize inactive clients and scan interval](screenshots/FleetPeekSettingsAdvanced.png) | |
+
+### Diagnostics
+
+Diagnostics shows config and log paths relative to your home directory, so screenshots and copied diagnostics do not include your Linux username.
+
+| Paths, scan health, and hotkeys | Hotkey bindings, settings, and preview policy |
+| :---: | :---: |
+| ![Diagnostics: home-relative config and log paths, scan health, and hotkey grab status](screenshots/FleetPeekDiagnostics01.png) | ![Diagnostics: hotkey conflicts and grabbed bindings, current settings, and preview policy](screenshots/FleetPeekDiagnostics02.png) |
+| **Capture capabilities and preview runtime** | |
+| ![Diagnostics: MIT-SHM, Composite, and DAMAGE availability, plus live preview capture statistics](screenshots/FleetPeekDiagnostics03.png) | |
+
+### Help
+
+| | |
+| :---: | :---: |
+| ![In-app help: hotkey examples and supported modifiers](screenshots/FleetPeekHelp01.png) | ![In-app help: clearing hotkeys, runtime behavior, and diagnostics](screenshots/FleetPeekHelp02.png) |
 
 ## Target Platform
 
@@ -256,7 +294,7 @@ Logs and diagnostics can include:
 - Window titles for detected or ignored EVE-ish windows.
 - X11 window IDs.
 - Process IDs when available.
-- Config and log paths.
+- Config and log paths. Diagnostics shows these relative to your home directory (for example `~/.config/fleetpeek/config.json`), but error messages in log files may include the full path, which contains your Linux username.
 - Hotkey settings and hotkey grab status.
 - Scan and window-management errors.
 

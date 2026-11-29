@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
@@ -189,6 +189,20 @@ fn config_path() -> PathBuf {
         .join("config.json")
 }
 
+/// Formats a path for display with the home directory shown as `~`, so
+/// diagnostics and screenshots do not reveal the Linux username.
+pub fn display_path(path: &Path) -> String {
+    display_path_with_home(path, dirs::home_dir().as_deref())
+}
+
+fn display_path_with_home(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(relative) if relative.as_os_str().is_empty() => "~".to_string(),
+        Some(relative) => format!("~/{}", relative.display()),
+        None => path.display().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +231,37 @@ mod tests {
         assert_eq!(config.preview.inactive_fps, 1);
         assert_eq!(config.preview.hover_fps, 15);
         assert_eq!(config.preview.active_fps_when_hide_active, 10);
+    }
+
+    #[test]
+    fn display_path_replaces_home_directory_with_tilde() {
+        let home = Path::new("/home/pilot");
+
+        assert_eq!(
+            display_path_with_home(
+                Path::new("/home/pilot/.config/fleetpeek/config.json"),
+                Some(home)
+            ),
+            "~/.config/fleetpeek/config.json"
+        );
+        assert_eq!(display_path_with_home(home, Some(home)), "~");
+    }
+
+    #[test]
+    fn display_path_leaves_paths_outside_home_unchanged() {
+        let home = Path::new("/home/pilot");
+
+        assert_eq!(
+            display_path_with_home(Path::new("/home/pilot2/.config"), Some(home)),
+            "/home/pilot2/.config"
+        );
+        assert_eq!(
+            display_path_with_home(Path::new("/etc/fleetpeek"), Some(home)),
+            "/etc/fleetpeek"
+        );
+        assert_eq!(
+            display_path_with_home(Path::new("/home/pilot/.config"), None),
+            "/home/pilot/.config"
+        );
     }
 }

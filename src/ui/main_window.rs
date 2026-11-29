@@ -19,7 +19,7 @@ use x11rb::{
 };
 
 use crate::{
-    config::{config_file_path, log_dir, AppConfig, PreviewConfig, SavedPosition},
+    config::{config_file_path, display_path, log_dir, AppConfig, PreviewConfig, SavedPosition},
     eve_window::EveWindow,
     logging,
     preview::capture::{
@@ -979,8 +979,11 @@ impl State {
         output.push_str("=====================\n\n");
         output.push_str(&format!("Last scan: {}\n", self.last_scan_status.borrow()));
         output.push_str(&format!("X11 available: {}\n", self.wm.is_some()));
-        output.push_str(&format!("Config path: {}\n", config_file_path().display()));
-        output.push_str(&format!("Log path: {}\n\n", log_dir().display()));
+        output.push_str(&format!(
+            "Config path: {}\n",
+            display_path(&config_file_path())
+        ));
+        output.push_str(&format!("Log path: {}\n\n", display_path(&log_dir())));
 
         output.push_str("Scan Health\n");
         output.push_str("-----------\n");
