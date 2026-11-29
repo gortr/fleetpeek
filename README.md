@@ -171,7 +171,7 @@ The `~` prefix means `$HOME`, so the full path depends on the Linux username run
 
 ## How It Was Built
 
-FleetPeek was built with OpenAI Codex working under my direction. I defined the features and behavior, reviewed the changes, and test each version on my own Linux Mint multibox setup. Issues and pull requests are read and answered by me.
+FleetPeek was built with AI coding assistants working under my direction: OpenAI Codex wrote the initial versions, and Anthropic's Claude Code has also been used since v0.1.1. Commits made with Claude Code are marked with a `Co-Authored-By: Claude` line. I defined the features and behavior, reviewed the changes, and test each version on my own Linux Mint multibox setup. Issues and pull requests are read and answered by me.
 
 ## License
 
